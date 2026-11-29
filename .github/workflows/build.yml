@@ -37,6 +37,24 @@ jobs:
           pip install numpy pillow
           python tests/test_core.py 2>&1 | tee -a build.log
 
+      - name: 安裝最新 NDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK=$("$SDKM" --list 2>/dev/null | grep -o 'ndk;[0-9][0-9.]*' | cut -d';' -f2 | sort -V | tail -1)
+          echo "最新 NDK：$NDK" | tee -a build.log
+          yes | "$SDKM" "ndk;$NDK" > /dev/null
+          echo "NDK_VERSION=$NDK" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: .cache
+          key: native-${{ hashFiles('scripts/fetch_native.sh', 'scripts/models.sha256') }}
+
+      - name: 下載 ncnn 與超解析度模型
+        run: |
+          set -o pipefail
+          bash scripts/fetch_native.sh 2>&1 | tee -a build.log
+
       - name: 準備簽章金鑰
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}

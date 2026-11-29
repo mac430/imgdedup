@@ -6,12 +6,14 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.webkit.JavascriptInterface;
@@ -25,6 +27,7 @@ import android.widget.FrameLayout;
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.IntentCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -38,6 +41,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 
 /** App 外殼：在背景啟動 Python 網頁伺服器，用 WebView 顯示介面。 */
 public class MainActivity extends ComponentActivity {
@@ -47,6 +53,7 @@ public class MainActivity extends ComponentActivity {
     private WebView web;
     private Updater updater;
     private boolean askedNotification;
+    private volatile String pendingShare;      // 從相簿分享進來、尚未交給網頁的圖片路徑
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -108,6 +115,7 @@ public class MainActivity extends ComponentActivity {
             }
         });
 
+        handleShareIntent(getIntent());
         if (serverUrl != null) {
             web.loadUrl(serverUrl);
         } else {
@@ -120,6 +128,7 @@ public class MainActivity extends ComponentActivity {
         try {
             synchronized (START_LOCK) {
                 if (serverUrl == null) {
+                    Upscaler.init(getApplicationContext());
                     if (!Python.isStarted()) Python.start(new AndroidPlatform(getApplicationContext()));
                     String db = new File(getFilesDir(), "imgdedup.db").getPath();
                     serverUrl = Python.getInstance().getModule("imgdedup")
@@ -147,6 +156,63 @@ public class MainActivity extends ComponentActivity {
             if (web != null) web.evaluateJavascript("window.appEvent&&window.appEvent("
                     + JSONObject.quote(name) + "," + (json == null ? "{}" : json) + ")", null);
         });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    /** 收到分享的圖片：取得真實路徑（取不到就複製到暫存），交給網頁去找相似圖 */
+    private void handleShareIntent(Intent it) {
+        if (it == null || !Intent.ACTION_SEND.equals(it.getAction())) return;
+        Uri uri = IntentCompat.getParcelableExtra(it, Intent.EXTRA_STREAM, Uri.class);
+        if (uri == null) return;
+        new Thread(() -> {
+            String path = resolveShared(uri);
+            if (path == null) return;
+            pendingShare = path;
+            runOnUiThread(() -> {
+                if (web == null) return;
+                web.evaluateJavascript("window.appEvent?(appEvent('share',{path:" + JSONObject.quote(path)
+                        + "}),true):false", v -> {
+                    if ("true".equals(v)) pendingShare = null;
+                });
+            });
+        }, "imgdedup-share").start();
+    }
+
+    private String resolveShared(Uri uri) {
+        if ("file".equals(uri.getScheme())) return uri.getPath();
+        try (Cursor c = getContentResolver().query(uri, new String[]{"_data"}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String p = c.getString(0);
+                if (p != null && new File(p).canRead()) return p;
+            }
+        } catch (Exception ignored) {
+            // 部分 App 分享的網址查不到 _data，改用複製
+        }
+        String name = "shared.jpg";
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) name = new File(c.getString(0)).getName();
+        } catch (Exception ignored) {
+        }
+        File dir = new File(getCacheDir(), "shared");
+        File[] old = dir.listFiles();
+        if (old != null) for (File f : old) f.delete();
+        if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        File out = new File(dir, name);
+        try (InputStream in = getContentResolver().openInputStream(uri); OutputStream os = new FileOutputStream(out)) {
+            if (in == null) return null;
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            return out.getPath();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @Override
@@ -229,6 +295,13 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void setBusy(boolean busy) {
             runOnUiThread(() -> MainActivity.this.setBusy(busy));
+        }
+
+        @JavascriptInterface
+        public String takeShare() {
+            String p = pendingShare;
+            pendingShare = null;
+            return p == null ? "" : p;
         }
 
         @JavascriptInterface

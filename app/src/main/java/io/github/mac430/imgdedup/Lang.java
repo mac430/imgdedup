@@ -35,7 +35,7 @@ final class Lang {
             case "startingHint": return new String[]{"第一次開啟需要幾秒鐘", "第一次打开需要几秒钟", "The first launch takes a few seconds"}[i];
             case "startFailed": return new String[]{"啟動失敗", "启动失败", "Failed to start"}[i];
             case "channel": return new String[]{"掃描進度", "扫描进度", "Scan progress"}[i];
-            case "scanning": return new String[]{"正在掃描圖片", "正在扫描图片", "Scanning images"}[i];
+            case "scanning": return new String[]{"正在處理圖片", "正在处理图片", "Processing images"}[i];
             case "scanningHint": return new String[]{"可以先切到其他 App，完成後回來查看結果",
                     "可以先切到其他 App，完成后回来查看结果",
                     "You can switch to other apps and come back when it finishes"}[i];

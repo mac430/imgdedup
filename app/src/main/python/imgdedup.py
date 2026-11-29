@@ -64,7 +64,7 @@ except ImportError:
     pass
 
 TRASH = "_dedup_trash"
-CACHE_VERSION = 1
+CACHE_VERSION = 2   # 2：加入 8 個方向的雜湊（旋轉／鏡像）
 SIG = 384          # 精細比對時縮放到 SIG x SIG
 BLOCK = 8          # 每個分區的邊長
 # 判定門檻（0~255 的像素差）。寧可判成「差分」讓人看，也不要誤判成同一張。
@@ -78,6 +78,15 @@ VARIANT_MEAN = 30.0
 SIMILAR_MEAN = 35.0
 SIMILAR_HAMMING = 6
 ASPECT_TOL = 0.03
+LOW_RES = 720          # 短邊小於此值視為低解析度，建議超解析度
+MAX_UPSCALE_PIXELS = 36_000_000
+
+DEFAULT_SETTINGS = {
+    "lang": None, "threshold": 10, "keepResults": True, "excludes": [], "keepRule": "resolution",
+    "preferDirs": [], "trashAutoClean": True, "thumb": "m", "rotation": True, "trashRoots": [],
+}
+STAT_KEYS = ("scans", "scanned", "trashed", "trashedBytes", "deleted", "deletedBytes", "restored", "upscaled")
+TRASH_DAYS = 30
 
 
 # ───────────────────────── 影像分析 ─────────────────────────
@@ -110,12 +119,29 @@ _n = np.arange(32)[None, :]
 _DCT = 2 * np.cos(np.pi * _k * (2 * _n + 1) / 64)
 
 
+def orient(a, t):
+    """8 種方向：0~3 旋轉 0/90/180/270 度，4~7 先左右鏡像再旋轉"""
+    if t >= 4:
+        a = a[:, ::-1]
+    return np.rot90(a, t % 4)
+
+
+def _hash(px):
+    low = _DCT @ px @ _DCT.T
+    bits = (low > np.median(low)).flatten()
+    return int.from_bytes(np.packbits(bits).tobytes(), "big")
+
+
 def phash(img):
     """回傳 (64-bit 雜湊, 是否幾乎全單色)"""
     px = np.asarray(img.convert("L").resize((32, 32), LANCZOS), dtype=np.float64)
-    low = _DCT @ px @ _DCT.T
-    bits = (low > np.median(low)).flatten()
-    return int.from_bytes(np.packbits(bits).tobytes(), "big"), bool(px.std() < 4)
+    return _hash(px), bool(px.std() < 4)
+
+
+def phash8(img):
+    """8 個方向的雜湊（16 字元 × 8），以及是否幾乎全單色"""
+    px = np.asarray(img.convert("L").resize((32, 32), LANCZOS), dtype=np.float64)
+    return "".join(f"{_hash(np.ascontiguousarray(orient(px, t))):016x}" for t in range(8)), bool(px.std() < 4)
 
 
 def analyze(path):
@@ -123,8 +149,8 @@ def analyze(path):
         data = f.read()
     sha = hashlib.sha256(data).hexdigest()
     img, w, h, animated, alpha = load_rgb(io.BytesIO(data), SIG)
-    ph, flat = phash(img)
-    return {"sha": sha, "phash": f"{ph:016x}", "w": w, "h": h,
+    ph8, flat = phash8(img)
+    return {"sha": sha, "phash": ph8[:16], "ph8": ph8, "w": w, "h": h,
             "flat": int(flat), "animated": int(animated), "alpha": int(alpha)}
 
 
@@ -149,14 +175,23 @@ def compare(a, b, hamming):
     return None
 
 
+_M1, _M2, _M4 = np.uint64(0x5555555555555555), np.uint64(0x3333333333333333), np.uint64(0x0F0F0F0F0F0F0F0F)
+_H01, _S1, _S2, _S4, _S56 = np.uint64(0x0101010101010101), np.uint64(1), np.uint64(2), np.uint64(4), np.uint64(56)
+
+
+def popcount_swar(x):
+    """位元計數（任意維度）。給沒有 np.bitwise_count 的舊版 numpy（例如 Android 版）使用"""
+    x = x - ((x >> _S1) & _M1)
+    x = (x & _M2) + ((x >> _S2) & _M2)
+    x = (x + (x >> _S4)) & _M4
+    return ((x * _H01) >> _S56).astype(np.int16)
+
+
 if hasattr(np, "bitwise_count"):
     def popcount(x):
         return np.bitwise_count(x).astype(np.int16)
 else:
-    _TABLE = np.array([bin(i).count("1") for i in range(256)], dtype=np.int16)
-
-    def popcount(x):
-        return _TABLE[x.view(np.uint8).reshape(-1, 8)].sum(axis=1)
+    popcount = popcount_swar
 
 
 # ───────────────────────── 掃描與分組 ─────────────────────────
@@ -167,15 +202,24 @@ def open_db(path):
                " ver INT, sha TEXT, phash TEXT, w INT, h INT, flat INT, animated INT, alpha INT)")
     db.execute("CREATE TABLE IF NOT EXISTS ignored(a TEXT, b TEXT, PRIMARY KEY(a, b))")
     db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS results(k TEXT PRIMARY KEY, v TEXT)")
+    if "ph8" not in [r[1] for r in db.execute("PRAGMA table_info(files)")]:
+        db.execute("ALTER TABLE files ADD COLUMN ph8 TEXT")
     return db
 
 
-def walk_images(root):
+def is_under(path, folders):
+    return any(path == d or path.startswith(d.rstrip(os.sep) + os.sep) for d in folders)
+
+
+def walk_images(root, excludes=()):
     seen = set()
+    excludes = [os.path.realpath(d) for d in excludes]
     for base, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs
                    if not d.startswith(".") and d != TRASH
-                   and not (d in ("data", "obb") and os.path.basename(base) == "Android")]
+                   and not (d in ("data", "obb") and os.path.basename(base) == "Android")
+                   and not is_under(os.path.realpath(os.path.join(base, d)), excludes)]
         for name in names:
             if name.startswith(".") or os.path.splitext(name)[1].lower() not in EXTS:
                 continue
@@ -194,12 +238,12 @@ def walk_images(root):
             yield p, st
 
 
-def collect(root, db_path, progress, cancel, workers):
+def collect(root, db_path, progress, cancel, workers, excludes=()):
     db = open_db(db_path)
     progress("list", 0, 0)
-    found = list(walk_images(root))
+    found = list(walk_images(root, excludes))
     files, errors, todo = [], [], []
-    cols = ("sha", "phash", "w", "h", "flat", "animated", "alpha")
+    cols = ("sha", "phash", "w", "h", "flat", "animated", "alpha", "ph8")
     for p, st in found:
         try:
             p.encode("utf-8")
@@ -208,7 +252,7 @@ def collect(root, db_path, progress, cancel, workers):
                            "error": "", "code": "badName"})
             continue
         base = {"path": p, "rel": os.path.relpath(p, root), "size": st.st_size, "mtime": st.st_mtime_ns}
-        row = db.execute("SELECT sha,phash,w,h,flat,animated,alpha FROM files WHERE path=? AND size=?"
+        row = db.execute("SELECT sha,phash,w,h,flat,animated,alpha,ph8 FROM files WHERE path=? AND size=?"
                          " AND mtime=? AND ver=?", (p, st.st_size, st.st_mtime_ns, CACHE_VERSION)).fetchone()
         if row:
             files.append({**base, **dict(zip(cols, row))})
@@ -231,7 +275,8 @@ def collect(root, db_path, progress, cancel, workers):
             done += 1
             if info:
                 files.append({**base, **info})
-                db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                db.execute("INSERT OR REPLACE INTO files(path,size,mtime,ver,sha,phash,w,h,flat,animated,alpha,ph8)"
+                           " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                            (base["path"], base["size"], base["mtime"], CACHE_VERSION,
                             *(info[c] for c in cols)))
                 if done % 200 == 0:
@@ -264,18 +309,27 @@ class SigCache:
         return s
 
 
-def quality_key(f):
-    """愈前面愈值得保留：解析度高 → 檔案大 → 檔名短 → 時間舊"""
-    return (-f["w"] * f["h"], -f["size"], len(os.path.basename(f["path"])), f["mtime"], f["path"])
+def quality_key(f, rule="resolution", prefer=()):
+    """愈前面愈值得保留。偏好資料夾優先，其次依規則，最後檔名短、路徑字母序"""
+    pref = 0 if prefer and is_under(f["path"], prefer) else 1
+    res, size, mtime = -f["w"] * f["h"], -f["size"], f["mtime"]
+    primary = {"resolution": (res, size, mtime), "size": (size, res, mtime),
+               "oldest": (mtime, res, size), "newest": (-mtime, res, size)}.get(rule, (res, size, mtime))
+    return (pref, *primary, len(os.path.basename(f["path"])), f["path"])
 
 
-def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=4):
+def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=4,
+                 keep=("resolution", ()), rotation=True):
+    rule, prefer = keep[0], [os.path.realpath(d) for d in keep[1]]
     by_sha = {}
-    for f in sorted(files, key=quality_key):
+    for f in sorted(files, key=lambda f: quality_key(f, rule, prefer)):
         by_sha.setdefault(f["sha"], []).append(f)
-    reps = [v[0] for v in by_sha.values()]          # 已依品質排序
+    reps = [v[0] for v in by_sha.values()]          # 已依保留規則排序
     elig = [f for f in reps if not f["flat"] and not f["animated"]]
     hashes = np.array([int(f["phash"], 16) for f in elig], dtype=np.uint64)
+    if rotation:
+        h8 = np.array([[int((f.get("ph8") or f["phash"] * 8)[k * 16:(k + 1) * 16], 16) for k in range(8)]
+                       for f in elig], dtype=np.uint64).reshape(len(elig), 8)
     free = np.ones(len(elig), dtype=bool)
     cache = SigCache()
     clusters, used = [], set()
@@ -283,35 +337,72 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
     def blocked(a, b):
         return tuple(sorted((a["sha"], b["sha"]))) in ignored
 
-    def relation(a, b):
+    def relation(a, b, t=0):
+        """t：把 a 轉成哪個方向後才像 b"""
         if blocked(a, b):
             return None
-        if abs(a["w"] * b["h"] / (a["h"] * b["w"]) - 1) > ASPECT_TOL:
+        aw, ah = (a["h"], a["w"]) if t % 2 else (a["w"], a["h"])
+        if abs(aw * b["h"] / (ah * b["w"]) - 1) > ASPECT_TOL:
             return None
         sa, sb = cache.get(a["path"]), cache.get(b["path"])
         if sa is None or sb is None:
             return None
-        kind = compare(sa, sb, bin(int(a["phash"], 16) ^ int(b["phash"], 16)).count("1"))
+        if t:
+            sa = np.ascontiguousarray(orient(sa, t))
+        ha = int((a.get("ph8") or a["phash"] * 8)[t * 16:(t + 1) * 16], 16)
+        kind = compare(sa, sb, bin(ha ^ int(b["phash"], 16)).count("1"))
+        if kind and t:
+            return "rotated"      # 旋轉或鏡像過，請使用者自己確認
         if kind == "same" and a["alpha"] != b["alpha"]:
             return "variant"      # 一張去背、一張有底色，不建議自動刪
         return kind
+
+    # 先分批用矩陣運算找出每張圖的候選（比一張一張比快十倍以上）
+    n = len(elig)
+    cand = [None] * n
+    chunk = max(1, min(256, 2_000_000 // max(n, 1)))
+    for s0 in range(0, n, chunk):
+        if cancel is not None and cancel.is_set():
+            break
+        e0 = min(n, s0 + chunk)
+        if rotation:
+            dmin = popcount(h8[s0:e0, 0, None] ^ hashes[None, :])
+            tbest = np.zeros(dmin.shape, dtype=np.int8)
+            for t in range(1, 8):                                        # 逐一方向取最小值
+                d = popcount(h8[s0:e0, t, None] ^ hashes[None, :])
+                better = d < dmin
+                dmin = np.where(better, d, dmin)
+                tbest[better] = t
+        else:
+            dmin, tbest = popcount(hashes[s0:e0, None] ^ hashes[None, :]), None
+        for r in range(e0 - s0):
+            idx = np.nonzero(dmin[r] <= threshold)[0]
+            cand[s0 + r] = (idx, tbest[r, idx] if rotation else np.zeros(len(idx), dtype=np.int64))
+        if progress:
+            progress("compare", e0 // 2, n)
 
     with ThreadPoolExecutor(workers) as pool:
         for i, head in enumerate(elig):
             if cancel is not None and cancel.is_set():
                 break
-            if progress and (i % 50 == 0 or i == len(elig) - 1):
-                progress("compare", i + 1, len(elig))
+            if progress and (i % 50 == 0 or i == n - 1):
+                progress("compare", n // 2 + (i + 1) // 2, n)
             if not free[i]:
                 continue
             free[i] = False
-            near = np.nonzero((popcount(hashes ^ hashes[i]) <= threshold) & free)[0]
+            idx, tsel = cand[i]
+            keep_mask = free[idx]
+            near, near_t = idx[keep_mask], tsel[keep_mask]
+            best_t = dict(zip(near.tolist(), near_t.tolist()))
             if not len(near):
                 continue
             list(pool.map(lambda f: cache.get(f["path"]), [head] + [elig[j] for j in near]))
             members = [(head, "keep", None)]
             for j in near:
-                kind = relation(head, elig[j])
+                t = int(best_t[j])
+                kind = relation(head, elig[j], t)
+                if kind is None and t:
+                    kind = relation(head, elig[j], 0)   # 雜湊方向判斷不準時，退回正常方向再試一次
                 if kind:
                     free[j] = False
                     members.append((elig[j], kind, head))
@@ -320,6 +411,9 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
             # 群組內再找一次：差分本身的低畫質版，要指向那張差分而不是主圖
             versions, final = [head], [members[0]]
             for f, kind, ref in members[1:]:
+                if kind == "rotated":
+                    final.append((f, kind, ref))
+                    continue
                 dup = next((v for v in versions if relation(v, f) == "same"), None)
                 if dup is not None:
                     final.append((f, "same", dup))
@@ -344,7 +438,20 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
 
 # ───────────────────────── 應用程式狀態 ─────────────────────────
 
+def _java_upscaler():
+    """Android app 內才有原生超解析度；電腦或 Termux 版回傳 None"""
+    try:
+        from java import jclass   # Chaquopy 提供
+        up = jclass("io.github.mac430.imgdedup.Upscaler")
+        return up if up.available() else None
+    except Exception:
+        return None
+
+
 class App:
+    FILE_KEYS = ("path", "rel", "size", "mtime", "sha", "phash", "ph8", "w", "h", "flat", "animated", "alpha",
+                 "kind", "ref")
+
     def __init__(self, db_path, workers):
         self.db_path, self.workers = db_path, workers
         self.lock = threading.RLock()
@@ -354,21 +461,85 @@ class App:
         self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
         self.message_args = {}
         self._ids = itertools.count(1)
+        self.upscaler = _java_upscaler()
+        self.job = None            # 超解析度工作狀態
+        self.job_cancel = threading.Event()
         open_db(db_path).close()
+        threading.Thread(target=self._startup, daemon=True).start()
 
-    def get_lang(self):
+    # ── 設定與統計 ──
+    def _read(self, table, key, default):
         db = open_db(self.db_path)
-        row = db.execute("SELECT v FROM settings WHERE k='lang'").fetchone()
+        row = db.execute(f"SELECT v FROM {table} WHERE k=?", (key,)).fetchone()
         db.close()
-        return row[0] if row else None
+        try:
+            return json.loads(row[0]) if row else default
+        except ValueError:
+            return default
 
-    def set_lang(self, lang):
-        if lang not in ("zh-Hant", "zh-Hans", "en"):
-            raise UserError("generic", detail=str(lang))
+    def _write(self, table, key, value):
         db = open_db(self.db_path)
-        db.execute("INSERT OR REPLACE INTO settings VALUES('lang', ?)", (lang,))
+        if value is None:
+            db.execute(f"DELETE FROM {table} WHERE k=?", (key,))
+        else:
+            db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?, ?)", (key, json.dumps(value, ensure_ascii=False)))
         db.commit()
         db.close()
+
+    def settings(self):
+        out = dict(DEFAULT_SETTINGS)
+        db = open_db(self.db_path)
+        for k, v in db.execute("SELECT k, v FROM settings"):
+            if k in out:
+                try:
+                    out[k] = json.loads(v)
+                except ValueError:
+                    out[k] = v          # 舊版直接存字串（lang）
+        db.close()
+        return out
+
+    def get_lang(self):
+        return self.settings()["lang"]
+
+    def set_settings(self, patch):
+        checks = {
+            "lang": lambda v: v in ("zh-Hant", "zh-Hans", "en"),
+            "threshold": lambda v: v in (6, 10, 14),
+            "keepResults": lambda v: isinstance(v, bool),
+            "excludes": lambda v: isinstance(v, list) and len(v) <= 200 and all(isinstance(x, str) for x in v),
+            "keepRule": lambda v: v in ("resolution", "size", "oldest", "newest"),
+            "preferDirs": lambda v: isinstance(v, list) and len(v) <= 200 and all(isinstance(x, str) for x in v),
+            "trashAutoClean": lambda v: isinstance(v, bool),
+            "thumb": lambda v: v in ("s", "m", "l"),
+            "rotation": lambda v: isinstance(v, bool),
+        }
+        for k, v in patch.items():
+            if k not in checks or not checks[k](v):
+                raise UserError("generic", detail=f"{k}={v!r}")
+        for k, v in patch.items():
+            if k in ("excludes", "preferDirs"):
+                v = sorted({os.path.realpath(os.path.expanduser(x)) for x in v})
+            self._write("settings", k, v)
+        if patch.get("keepResults") is False:
+            self._write("results", "last", None)
+        elif patch.get("keepResults") is True:
+            with self.lock:
+                self.save_results()
+        return self.settings()
+
+    def stats(self):
+        st = self._read("settings", "stats", {})
+        return {k: int(st.get(k, 0)) for k in STAT_KEYS}
+
+    def add_stats(self, **inc):
+        with self.lock:
+            st = self.stats()
+            for k, v in inc.items():
+                st[k] = st.get(k, 0) + int(v)
+            self._write("settings", "stats", st)
+
+    def reset_stats(self):
+        self._write("settings", "stats", None)
         return {}
 
     def ignored(self):
@@ -376,6 +547,10 @@ class App:
         rows = set(db.execute("SELECT a,b FROM ignored").fetchall())
         db.close()
         return rows
+
+    def _group_opts(self):
+        cfg = self.settings()
+        return {"keep": (cfg["keepRule"], cfg["preferDirs"]), "rotation": cfg["rotation"]}
 
     def add_group(self, files):
         ids = {}
@@ -387,6 +562,62 @@ class App:
             f["ref_id"] = ids.get(f["ref"])
         self.groups[next(self._ids)] = files
 
+    # ── 啟動：自動清理回收區、載入上次結果 ──
+    def _startup(self):
+        try:
+            cfg = self.settings()
+            if cfg["trashAutoClean"]:
+                for root in cfg["trashRoots"]:
+                    self.purge_trash(root)
+            if cfg["keepResults"]:
+                self.load_results()
+        except Exception:
+            pass
+
+    def save_results(self):
+        if not self.root or not self.settings()["keepResults"]:
+            return
+        data = {"root": self.root, "threshold": self.threshold, "time": int(time.time()),
+                "message": self.message, "messageArgs": self.message_args,
+                "groups": [[{k: f.get(k) for k in self.FILE_KEYS} for f in g] for g in self.groups.values()]}
+        self._write("results", "last", data)
+
+    def load_results(self):
+        data = self._read("results", "last", None)
+        if not data or self.root:
+            return
+        with self.lock:
+            if self.scanning or self.root:
+                return
+            self.scanning, self.phase, self.done, self.total = True, "load", 0, 0
+        try:
+            opts, ignored = self._group_opts(), self.ignored()
+            groups = []
+            for g in data["groups"]:
+                alive = []
+                for f in g:
+                    try:
+                        st = os.stat(f["path"])
+                        if (st.st_size, st.st_mtime_ns) == (f["size"], f["mtime"]):
+                            alive.append(f)
+                    except OSError:
+                        pass
+                paths = {f["path"] for f in alive}
+                if len(alive) == len(g):
+                    groups.append(alive)
+                elif len(alive) > 1 and all(f["ref"] is None or f["ref"] in paths for f in alive):
+                    groups.append(alive)
+                elif len(alive) > 1:
+                    groups += build_groups(alive, data["threshold"], ignored, workers=self.workers, **opts)
+            with self.lock:
+                self.root, self.threshold = data["root"], data["threshold"]
+                for g in groups:
+                    self.add_group(g)
+                self.message, self.message_args = "loaded", {"time": data["time"], **data.get("messageArgs", {})}
+        finally:
+            self.scanning = False
+
+    # ── 掃描 ──
     def start_scan(self, root, threshold):
         root = os.path.realpath(os.path.expanduser(root))
         if not os.path.isdir(root):
@@ -394,10 +625,11 @@ class App:
         if TRASH in root.split(os.sep):
             raise UserError("isTrash")
         with self.lock:
-            if self.scanning:
+            if self.scanning or (self.job and self.job["running"]):
                 raise UserError("busy")
             self.scanning, self.root, self.threshold = True, root, max(0, min(int(threshold), 20))
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
+            self.message_args = {}
             self.cancel.clear()
         threading.Thread(target=self._scan, daemon=True).start()
 
@@ -406,9 +638,14 @@ class App:
 
     def _scan(self):
         try:
-            files, errors = collect(self.root, self.db_path, self._progress, self.cancel, self.workers)
+            cfg = self.settings()
+            if cfg["trashAutoClean"]:
+                self.purge_trash(self.root)
+            files, errors = collect(self.root, self.db_path, self._progress, self.cancel, self.workers,
+                                    cfg["excludes"])
             groups = [] if self.cancel.is_set() else build_groups(
-                files, self.threshold, self.ignored(), self._progress, self.cancel, self.workers)
+                files, self.threshold, self.ignored(), self._progress, self.cancel, self.workers,
+                **self._group_opts())
             with self.lock:
                 self.errors = errors
                 if self.cancel.is_set():
@@ -417,6 +654,9 @@ class App:
                     for g in groups:
                         self.add_group(g)
                     self.message, self.message_args = "done", {"files": len(files)}
+                    self.save_results()
+            if not self.cancel.is_set():
+                self.add_stats(scans=1, scanned=len(files))
         except Exception as e:
             self.message, self.message_args = "failed", {"error": f"{type(e).__name__}: {e}"}
         finally:
@@ -425,31 +665,74 @@ class App:
     def state(self):
         with self.lock:
             sug = [f for g in self.groups.values() for f in g if f["kind"] in ("exact", "same")]
-            return {"version": VERSION, "releases": RELEASES_URL, "root": self.root, "scanning": self.scanning, "phase": self.phase,
-                    "done": self.done, "total": self.total, "message": self.message,
-                    "messageArgs": self.message_args, "lang": self.get_lang(),
+            job = dict(self.job) if self.job else None
+            if job:
+                job["results"] = job["results"][-50:]
+            return {"version": VERSION, "releases": RELEASES_URL, "root": self.root, "scanning": self.scanning,
+                    "phase": self.phase, "done": self.done, "total": self.total, "message": self.message,
+                    "messageArgs": self.message_args, "settings": self.settings(), "stats": self.stats(),
                     "groups": len(self.groups), "suggested": len(sug),
                     "suggestedBytes": sum(f["size"] for f in sug),
                     "errors": self.errors[:30], "errorCount": len(self.errors),
-                    "trash": len(self.read_manifest())}
+                    "trash": len(self.read_manifest()), "canUpscale": self.upscaler is not None,
+                    "gpu": bool(self.upscaler and self.upscaler.gpu()), "job": job}
 
     # ── 回收區 ──
-    def trash_dir(self):
-        d = os.path.join(self.root, TRASH)
+    def trash_dir(self, root=None):
+        d = os.path.join(root or self.root, TRASH)
         if os.path.islink(d):
             raise UserError("trashLink")
         return d
 
-    def read_manifest(self):
-        if not self.root:
+    def read_manifest(self, root=None):
+        root = root or self.root
+        if not root:
             return []
         try:
-            with open(os.path.join(self.root, TRASH, "manifest.jsonl"), encoding="utf-8") as f:
+            trash = os.path.join(root, TRASH)
+            with open(os.path.join(trash, "manifest.jsonl"), encoding="utf-8") as f:
                 items = [json.loads(line) for line in f if line.strip()]
-            trash = os.path.join(self.root, TRASH)
             return [x for x in items if os.path.exists(os.path.join(trash, x["trash"]))]
         except (OSError, ValueError, KeyError):
             return []
+
+    def purge_trash(self, root, days=TRASH_DAYS):
+        """刪除回收區中放超過 days 天的批次；回傳刪除的檔案數"""
+        try:
+            trash = self.trash_dir(root)
+        except UserError:
+            return 0
+        if not os.path.isdir(trash):
+            return 0
+        limit = time.time() - days * 86400
+        count = size = 0
+        for name in os.listdir(trash):
+            d = os.path.join(trash, name)
+            try:
+                when = time.mktime(time.strptime(name[:15], "%Y%m%d-%H%M%S"))
+            except ValueError:
+                continue
+            if when >= limit or not os.path.isdir(d) or os.path.islink(d):
+                continue
+            for b, _, names in os.walk(d):
+                for n in names:
+                    count += 1
+                    try:
+                        size += os.path.getsize(os.path.join(b, n))
+                    except OSError:
+                        pass
+            shutil.rmtree(d, ignore_errors=True)
+        if count:
+            left = self.read_manifest(root)
+            with open(os.path.join(trash, "manifest.jsonl"), "w", encoding="utf-8") as f:
+                f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in left)
+            self.add_stats(deleted=count, deletedBytes=size)
+        return count
+
+    def _remember_trash_root(self):
+        roots = self.settings()["trashRoots"]
+        if self.root not in roots:
+            self._write("settings", "trashRoots", (roots + [self.root])[-50:])
 
     def move_to_trash(self, ids, force):
         with self.lock:
@@ -459,12 +742,14 @@ class App:
             wiped = [g for g in self.groups.values() if all(f["id"] in ids for f in g)]
             if wiped and not force:
                 return {"needConfirm": len(wiped)}
+            touched = [g for g in self.groups.values() if any(f["id"] in ids for f in g)]
             trash = self.trash_dir()
             changed = []
             os.makedirs(trash, exist_ok=True)
             open(os.path.join(trash, ".nomedia"), "a").close()   # Android 相簿不顯示回收區
+            self._remember_trash_root()
             batch = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
-            moved, failed = set(), []
+            moved, failed, size = set(), [], 0
             with open(os.path.join(trash, "manifest.jsonl"), "a", encoding="utf-8") as log:
                 for i in ids:
                     f = self.by_id[i]
@@ -480,16 +765,24 @@ class App:
                         log.flush()
                         os.rename(f["path"], dest)
                         moved.add(i)
+                        size += f["size"]
                         changed += [f["path"], dest]
                     except UserError as e:
                         failed.append({"rel": f["rel"], "error": "", "code": e.code})
                     except OSError as e:
                         failed.append({"rel": f["rel"], "error": str(e)})
+            # 被處理過的群組中留下來、但解析度偏低的圖片 → 建議超解析度
+            low = [{"id": f["id"], "rel": f["rel"], "w": f["w"], "h": f["h"]}
+                   for g in touched for f in g
+                   if f["id"] not in moved and min(f["w"], f["h"]) < LOW_RES and not f["animated"]]
             self._drop(moved)
-            return {"moved": len(moved), "failed": failed, "changed": changed}
+            self.save_results()
+        if moved:
+            self.add_stats(trashed=len(moved), trashedBytes=size)
+        return {"moved": len(moved), "failed": failed, "changed": changed, "lowRes": low}
 
     def _drop(self, ids):
-        ignored = self.ignored()
+        ignored, opts = self.ignored(), self._group_opts()
         for gid, g in list(self.groups.items()):
             if not any(f["id"] in ids for f in g):
                 continue
@@ -500,7 +793,7 @@ class App:
                 continue
             del self.groups[gid]
             if len(rest) > 1:
-                for sub in build_groups(rest, self.threshold, ignored, workers=self.workers):
+                for sub in build_groups(rest, self.threshold, ignored, workers=self.workers, **opts):
                     self.add_group(sub)
         for i in ids:
             self.by_id.pop(i, None)
@@ -518,8 +811,9 @@ class App:
             for sha in shas:                         # 完全相同的副本仍然要列出
                 same = [f for f in g if f["sha"] == sha]
                 if len(same) > 1:
-                    for sub in build_groups(same, self.threshold, set(), workers=self.workers):
+                    for sub in build_groups(same, self.threshold, set(), workers=self.workers, **self._group_opts()):
                         self.add_group(sub)
+            self.save_results()
             return {}
 
     def restore(self):
@@ -544,7 +838,9 @@ class App:
                 changed += [src, dst]
             with open(os.path.join(trash, "manifest.jsonl"), "w", encoding="utf-8") as f:
                 f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in left)
-            return {"restored": count, "skipped": len(left), "changed": changed}
+        if count:
+            self.add_stats(restored=count)
+        return {"restored": count, "skipped": len(left), "changed": changed}
 
     def empty_trash(self):
         with self.lock:
@@ -552,9 +848,135 @@ class App:
                 raise UserError("notReady")
             d = self.trash_dir()
             changed = [os.path.join(b, n) for b, _, names in os.walk(d) for n in names]
+            size = sum(os.path.getsize(p) for p in changed if os.path.isfile(p))
             if os.path.isdir(d):
                 shutil.rmtree(d)
-            return {"changed": changed}
+        files = [p for p in changed if not p.endswith(("manifest.jsonl", ".nomedia"))]
+        if files:
+            self.add_stats(deleted=len(files), deletedBytes=size)
+        return {"changed": changed}
+
+    # ── 分享進來的圖片：在資料夾裡找相似圖 ──
+    def find_similar(self, target, root):
+        target = os.path.realpath(target)
+        if not os.path.isfile(target):
+            raise UserError("noFile")
+        root = os.path.realpath(root)
+        if not os.path.isdir(root):
+            raise UserError("noFolder")
+        with self.lock:
+            if self.scanning or (self.job and self.job["running"]):
+                raise UserError("busy")
+            self.scanning, self.root, self.threshold = True, root, 14
+            self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
+            self.message_args = {}
+            self.cancel.clear()
+
+        def run():
+            try:
+                cfg = self.settings()
+                files, errors = collect(root, self.db_path, self._progress, self.cancel, self.workers,
+                                        cfg["excludes"])
+                if not any(f["path"] == target for f in files):
+                    st = os.stat(target)
+                    files.append({"path": target, "rel": os.path.basename(target), "size": st.st_size,
+                                  "mtime": st.st_mtime_ns, **analyze(target)})
+                me = next(f for f in files if f["path"] == target)
+                groups = build_groups(files, 14, self.ignored(), self._progress, self.cancel, self.workers,
+                                      **self._group_opts())
+                hit = [g for g in groups if any(f["sha"] == me["sha"] for f in g)]
+                with self.lock:
+                    self.errors = errors
+                    for g in hit:
+                        self.add_group(g)
+                    self.message = "shareDone" if hit else "shareNone"
+                    self.message_args = {"name": os.path.basename(target), "n": sum(len(g) - 1 for g in hit)}
+            except UserError as e:
+                self.message, self.message_args = "failed", {"error": e.code}
+            except Exception as e:
+                self.message, self.message_args = "failed", {"error": f"{type(e).__name__}: {e}"}
+            finally:
+                self.scanning = False
+
+        threading.Thread(target=run, daemon=True).start()
+        return {}
+
+    # ── 超解析度 ──
+    def start_upscale(self, ids, model, scale, denoise):
+        if self.upscaler is None:
+            raise UserError("noUpscale")
+        if model not in ("realcugan", "waifu2x") or scale not in (2, 4) or denoise not in ("off", "low", "high"):
+            raise UserError("generic", detail="bad options")
+        with self.lock:
+            if self.scanning or (self.job and self.job["running"]):
+                raise UserError("busy")
+            items = [dict(self.by_id[int(i)]) for i in ids if int(i) in self.by_id]
+            if not items:
+                raise UserError("notFound")
+            self.job = {"running": True, "done": 0, "total": len(items), "current": "", "results": [],
+                        "ok": 0, "failed": 0}
+            self.job_cancel.clear()
+        threading.Thread(target=self._upscale, args=(items, model, scale, denoise), daemon=True).start()
+        return {}
+
+    def _upscale(self, items, model, scale, denoise):
+        noise = {"off": -1, "low": 1, "high": 3}[denoise]
+        changed = []
+        for f in items:
+            if self.job_cancel.is_set():
+                break
+            self.job["current"] = f["rel"]
+            try:
+                out = upscale_file(self.upscaler, f["path"], model, scale, noise)
+                changed.append(out)
+                self.job["results"].append({"rel": f["rel"], "out": os.path.basename(out)})
+                self.job["ok"] += 1
+                self.add_stats(upscaled=1)
+            except UserError as e:
+                self.job["results"].append({"rel": f["rel"], "code": e.code})
+                self.job["failed"] += 1
+            except Exception as e:
+                self.job["results"].append({"rel": f["rel"], "code": "generic",
+                                            "detail": f"{type(e).__name__}: {e}"})
+                self.job["failed"] += 1
+            self.job["done"] += 1
+        self.job["changed"] = changed
+        self.job["running"] = False
+        self.job["current"] = ""
+
+
+def upscale_file(up, path, model, scale, noise):
+    """讀圖 → 原生超解析度（RGB）→ 透明度用 LANCZOS 放大 → 存成新檔，原檔不動"""
+    im = ImageOps.exif_transpose(Image.open(path))
+    w, h = im.size
+    if w * h * scale * scale > MAX_UPSCALE_PIXELS:
+        raise UserError("tooLarge")
+    alpha = None
+    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+        im = im.convert("RGBA")
+        if im.getchannel("A").getextrema()[0] < 250:
+            alpha = im.getchannel("A")
+    rgb = im.convert("RGB")
+    res = up.upscale(rgb.tobytes(), w, h, model, scale, noise)
+    if res is None:
+        raise UserError("upscaleFailed")
+    out = Image.frombytes("RGB", (w * scale, h * scale), bytes(res))
+    if alpha is not None:
+        out.putalpha(alpha.resize(out.size, LANCZOS))
+    stem, ext = os.path.splitext(path)
+    ext = ext.lower()
+    if alpha is not None or ext not in (".jpg", ".jpeg", ".jfif"):
+        ext = ".png"
+    dest = f"{stem}_{model}{scale}x{ext}"
+    n = 2
+    while os.path.exists(dest):
+        dest = f"{stem}_{model}{scale}x_{n}{ext}"
+        n += 1
+    if ext == ".png":
+        out.save(dest, "PNG", optimize=False, compress_level=6)
+    else:
+        out.save(dest, "JPEG", quality=95, subsampling=0)
+    return dest
 
 
 def _listable(path):
@@ -610,46 +1032,78 @@ def shortcuts():
 
 PAGE = r"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>imgdedup</title><style>
-:root{--bg:#f3f4f7;--card:#fff;--fg:#1c1c1e;--dim:#6b6b72;--line:#e2e2e8;--acc:#2563eb;--bad:#dc2626;--chip:#e8eefc;--shade:#0006}
-@media(prefers-color-scheme:dark){:root{--bg:#0f0f12;--card:#1b1b21;--fg:#ececf0;--dim:#9a9aa3;--line:#2e2e36;--acc:#60a5fa;--bad:#f87171;--chip:#1e2a40;--shade:#000a}}
+:root{--bg:#f3f4f7;--card:#fff;--fg:#1c1c1e;--dim:#6b6b72;--line:#e2e2e8;--acc:#2563eb;--acc2:#e8eefc;--bad:#dc2626;--chip:#e8eefc;--shade:#0006;--cell:150px}
+@media(prefers-color-scheme:dark){:root{--bg:#0f0f12;--card:#1b1b21;--fg:#ececf0;--dim:#9a9aa3;--line:#2e2e36;--acc:#60a5fa;--acc2:#1e2a40;--bad:#f87171;--chip:#1e2a40;--shade:#000a}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Noto Sans TC","Noto Sans SC",sans-serif}
 button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px}
 button{cursor:pointer;touch-action:manipulation}button:disabled{opacity:.45}
 .primary{background:var(--acc);border-color:var(--acc);color:#fff}.danger{background:var(--bad);border-color:var(--bad);color:#fff}
+.small{padding:4px 10px;font-size:13px}
 header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:4px;padding:8px 8px 8px 14px;background:var(--bg);border-bottom:1px solid var(--line)}
 header h1{flex:1;font-size:19px;margin:0;font-weight:650}
 .icon{border:0;background:none;font-size:22px;line-height:1;padding:8px 10px;border-radius:50%}
 main{padding:12px 12px 140px;max-width:1100px;margin:0 auto}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.card h3{margin:0 0 8px;font-size:15px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.end{justify-content:flex-end}
 .dim{color:var(--dim);font-size:13px;word-break:break-all}.label{font-size:13px;color:var(--dim);margin-bottom:4px}
 #path{flex:1;min-width:0;width:100%}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 2px}.chip{border:0;border-radius:999px;background:var(--chip);padding:5px 13px;font-size:14px}
-#dirs{max-height:300px;overflow:auto;margin-top:8px;border:1px solid var(--line);border-radius:10px}
-#dirs button{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:10px 12px}
-#dirs button:last-child{border-bottom:0}
+.dirs{max-height:300px;overflow:auto;margin-top:8px;border:1px solid var(--line);border-radius:10px}
+.dirs button{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:10px 12px}
+.dirs button:last-child{border-bottom:0}
 progress{width:100%;height:8px;accent-color:var(--acc)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(var(--cell),1fr));gap:10px;margin-top:10px}
 .item{border:2px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card)}.item.on{border-color:var(--bad)}
-.item img{width:100%;height:150px;object-fit:contain;background:#8882;display:block;cursor:zoom-in}
+.item img{width:100%;height:var(--cell);object-fit:contain;background:#8882;display:block;cursor:zoom-in}
 .item label{display:block;padding:6px 8px;cursor:pointer}.item input{width:19px;height:19px;vertical-align:middle;margin:0 4px 0 0}
 .tag{display:inline-block;font-size:12px;border-radius:6px;padding:0 6px;color:#fff}
-.keep{background:#16a34a}.exact{background:#dc2626}.same{background:#ea580c}.variant{background:#7c3aed}.similar{background:#64748b}
+.keep{background:#16a34a}.exact{background:#dc2626}.same{background:#ea580c}.variant{background:#7c3aed}.similar{background:#64748b}.rotated{background:#0d9488}
 .legend{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:13px;color:var(--dim);margin-top:8px}
 #bar{position:fixed;left:0;right:0;bottom:0;z-index:4;background:var(--card);border-top:1px solid var(--line);padding:10px 12px calc(10px + env(safe-area-inset-bottom))}
 #bar .row{max-width:1100px;margin:0 auto}#bar .grow{flex:1}
 .overlay{position:fixed;inset:0;z-index:9;display:flex;align-items:center;justify-content:center;background:var(--shade);padding:20px}
-.box{background:var(--card);border-radius:16px;padding:18px;max-width:420px;width:100%;box-shadow:0 10px 40px #0005}
-#dlgMsg{white-space:pre-line;margin-bottom:16px;max-height:60vh;overflow:auto}
-#view{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;z-index:8}
-#view img{flex:1;min-height:0;object-fit:contain;width:100%}#view .row{padding:10px;justify-content:center}
-#view button{background:#262629;color:#fff;border-color:#3a3a3f}#vinfo{font-size:13px;text-align:center;white-space:pre-line}
-.kv{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 0}
-.kv+.kv{border-top:1px solid var(--line);padding-top:12px;margin-top:6px}
-.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.seg button{border:0;border-radius:0;padding:6px 12px;font-size:14px}.seg button+button{border-left:1px solid var(--line)}
+.box{background:var(--card);border-radius:16px;padding:18px;max-width:440px;width:100%;box-shadow:0 10px 40px #0005;max-height:90vh;display:flex;flex-direction:column}
+#dlgMsg{white-space:pre-line;margin-bottom:16px;overflow:auto}
+/* 分段按鈕 */
+.seg{display:flex;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--card)}
+.seg button{flex:1;border:0;border-radius:0;padding:8px 10px;font-size:14px;white-space:nowrap}
+.seg button+button{border-left:1px solid var(--line)}
 .seg button.on{background:var(--acc);color:#fff}
+.segHint{font-size:13px;color:var(--dim);margin-top:6px}
+/* 開關 */
+.switch{position:relative;width:46px;height:28px;flex:none;border:0;padding:0;border-radius:999px;background:var(--line)}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:left .15s;box-shadow:0 1px 3px #0004}
+.switch.on{background:var(--acc)}.switch.on::after{left:21px}
+.set{display:flex;align-items:center;gap:12px;padding:10px 0}.set+.set{border-top:1px solid var(--line)}
+.set .txt{flex:1;min-width:0}.set .txt div:first-child{font-size:15px}
+/* 選項卡片 */
+.opts{display:grid;gap:8px}.opt{text-align:left;border-radius:12px;padding:10px 12px;display:flex;gap:10px;align-items:flex-start}
+.opt .dot{width:18px;height:18px;border-radius:50%;border:2px solid var(--line);flex:none;margin-top:2px}
+.opt.on{border-color:var(--acc);background:var(--acc2)}.opt.on .dot{border:5px solid var(--acc)}
+.folders{display:grid;gap:6px;margin-top:6px}.folder{display:flex;align-items:center;gap:8px;background:var(--bg);border-radius:10px;padding:6px 6px 6px 12px}
+.folder span{flex:1;min-width:0;font-size:13px;word-break:break-all}.folder button{border:0;background:none;font-size:18px;padding:2px 8px}
+/* 統計 */
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.stat{background:var(--bg);border-radius:12px;padding:10px 12px}.stat b{display:block;font-size:20px}.stat span{font-size:12px;color:var(--dim)}
+/* 預覽 */
+#view{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;z-index:8}
+#view .row{padding:10px;justify-content:center}
+#view button{background:#262629;color:#fff;border-color:#3a3a3f}#vinfo{font-size:13px;text-align:center;white-space:pre-line}
+#vsingle{flex:1;min-height:0;object-fit:contain;width:100%}
+#vcmpBox{flex:1;min-height:0;position:relative;overflow:hidden;touch-action:none;user-select:none}
+#vcmpBox img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;pointer-events:none}
+#vline{position:absolute;top:0;bottom:0;width:2px;background:#fff;transform:translateX(-1px);pointer-events:none}
+#vknob{position:absolute;bottom:22px;width:48px;height:48px;border-radius:50%;background:#fff;color:#111;transform:translateX(-24px);display:flex;align-items:center;justify-content:center;font-size:18px;pointer-events:none;box-shadow:0 2px 8px #0008}
+.pill{position:absolute;top:12px;left:50%;transform:translateX(-50%);display:flex;background:#000a;border-radius:999px;overflow:hidden;font-size:14px;pointer-events:none}
+.pill span{padding:6px 16px}.pill span+span{border-left:1px solid #fff4}
+/* 超解析度 */
+.uplist{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-top:8px}
+.upitem{border:2px solid var(--line);border-radius:10px;overflow:hidden}.upitem.on{border-color:var(--acc)}
+.upitem img{width:100%;height:100px;object-fit:contain;background:#8882;display:block}
+.upitem label{display:block;padding:4px 6px;font-size:12px}
+.result{font-size:13px;padding:4px 0;border-top:1px solid var(--line)}
 .empty{text-align:center;color:var(--dim);padding:28px 8px}
 [hidden]{display:none!important}
 </style></head><body>
@@ -661,117 +1115,224 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 <button class="primary" id="permBtn" data-t="permBtn"></button></div>
 <div class="card" id="pick"><div class="label" data-t="folder"></div>
 <div class="row"><input id="path" autocomplete="off"><button id="browse" data-t="browse"></button></div>
-<div class="chips" id="chips"></div><div id="dirs" hidden></div>
-<div class="row" style="margin-top:12px"><label class="row" style="gap:6px"><span data-t="range"></span> <select id="th"><option value="6" data-t="strict"></option><option value="10" selected data-t="normal"></option><option value="14" data-t="loose"></option></select></label>
-<span style="flex:1"></span><button id="cancel" hidden data-t="cancel"></button><button id="scan" class="primary" data-t="scan"></button></div></div>
+<div class="chips" id="chips"></div><div class="dirs" id="dirs" hidden></div>
+<div class="label" style="margin-top:14px" data-t="range"></div>
+<div class="seg" id="thSeg"><button data-v="6" data-t="strict"></button><button data-v="10" data-t="normal"></button><button data-v="14" data-t="loose"></button></div>
+<div class="segHint" id="thHint"></div>
+<div class="row end" style="margin-top:12px"><button id="cancel" hidden data-t="cancel"></button><button id="scan" class="primary" data-t="scan"></button></div></div>
 <div class="card" id="status" hidden><div id="msg" style="white-space:pre-line"></div><progress id="prog" hidden></progress>
-<div class="legend" id="legend" hidden><span><span class="tag keep" data-t="k_keep"></span> <span data-t="lg_keep"></span></span><span><span class="tag exact" data-t="k_exact"></span><span class="tag same" data-t="k_same"></span> <span data-t="lg_safe"></span></span><span><span class="tag variant" data-t="k_variantShort"></span><span class="tag similar" data-t="k_similar"></span> <span data-t="lg_check"></span></span></div>
+<div class="legend" id="legend" hidden><span><span class="tag keep" data-t="k_keep"></span> <span data-t="lg_keep"></span></span><span><span class="tag exact" data-t="k_exact"></span><span class="tag same" data-t="k_same"></span> <span data-t="lg_safe"></span></span><span><span class="tag variant" data-t="k_variantShort"></span><span class="tag similar" data-t="k_similar"></span><span class="tag rotated" data-t="k_rotated"></span> <span data-t="lg_check"></span></span></div>
 <details id="errs" hidden style="margin-top:6px"><summary class="dim"></summary><div class="dim"></div></details>
 <div class="row" id="trashRow" hidden style="margin-top:10px"><span id="trashN" style="flex:1"></span><button id="restore" data-t="restore"></button><button id="empty" class="danger" data-t="empty"></button></div></div>
 <div id="groups"></div>
 <div class="row" id="pager" hidden style="justify-content:center"><button id="prev" data-t="prev"></button><span id="pageN" class="dim"></span><button id="next" data-t="next"></button></div>
 </section>
+
 <section id="settings" hidden>
-<div class="card">
-<div class="kv"><span data-t="language"></span><div class="seg" id="langs"><button data-lang="zh-Hant">繁體中文</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div></div>
-<div class="kv"><span data-t="version"></span><b id="ver">—</b></div>
-<div class="row" style="margin-top:8px"><button id="upd" class="primary" data-t="checkUpdate"></button><button id="inst" class="primary" hidden data-t="install"></button></div>
+<div class="card"><div class="row"><h3 style="flex:1" data-t="statsTitle"></h3><button class="small" id="statsReset" data-t="reset"></button></div>
+<div class="stats" id="stats"></div></div>
+<div class="card"><h3 data-t="general"></h3>
+<div class="set"><div class="txt"><div data-t="language"></div></div></div>
+<div class="seg" id="langs"><button data-lang="zh-Hant">繁體中文</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div>
+<div class="set" style="border:0;margin-top:6px"><div class="txt"><div data-t="thumbSize"></div></div></div>
+<div class="seg" id="thumbSeg"><button data-v="s" data-t="thumbS"></button><button data-v="m" data-t="thumbM"></button><button data-v="l" data-t="thumbL"></button></div></div>
+<div class="card"><h3 data-t="scanSettings"></h3>
+<div class="set"><div class="txt"><div data-t="rotation"></div><div class="dim" data-t="rotationHint"></div></div><button class="switch" id="swRotation"></button></div>
+<div class="set" style="display:block"><div class="row"><div class="txt" style="flex:1"><div data-t="excludes"></div><div class="dim" data-t="excludesHint"></div></div><button class="small" id="addExclude" data-t="add"></button></div>
+<div class="folders" id="excludeList"></div></div></div>
+<div class="card"><h3 data-t="keepTitle"></h3><div class="opts" id="ruleOpts"></div>
+<div class="set" style="display:block;margin-top:8px"><div class="row"><div class="txt" style="flex:1"><div data-t="prefer"></div><div class="dim" data-t="preferHint"></div></div><button class="small" id="addPrefer" data-t="add"></button></div>
+<div class="folders" id="preferList"></div></div></div>
+<div class="card"><h3 data-t="dataTitle"></h3>
+<div class="set"><div class="txt"><div data-t="keepResults"></div><div class="dim" data-t="keepResultsHint"></div></div><button class="switch" id="swKeep"></button></div>
+<div class="set"><div class="txt"><div data-t="autoClean"></div><div class="dim" data-t="autoCleanHint"></div></div><button class="switch" id="swClean"></button></div></div>
+<div class="card"><h3 data-t="about"></h3>
+<div class="set"><div class="txt"><div data-t="version"></div></div><b id="ver">—</b></div>
+<div class="row" style="margin-top:4px"><button id="upd" class="primary" data-t="checkUpdate"></button><button id="inst" class="primary" hidden data-t="install"></button></div>
 <div class="dim" id="updMsg" style="margin-top:8px;white-space:pre-line"></div><progress id="updProg" hidden max="100" value="0" style="margin-top:8px"></progress></div>
+</section>
+
+<section id="upscale" hidden>
+<div class="card"><div class="dim" data-t="upIntro"></div>
+<div class="label" style="margin-top:12px" data-t="upModel"></div>
+<div class="seg" id="upModel"><button data-v="realcugan">Real-CUGAN</button><button data-v="waifu2x">waifu2x</button></div>
+<div class="segHint" id="upModelHint"></div>
+<div class="label" style="margin-top:12px" data-t="upScale"></div>
+<div class="seg" id="upScale"><button data-v="2">2×</button><button data-v="4">4×</button></div>
+<div class="label" style="margin-top:12px" data-t="upDenoise"></div>
+<div class="seg" id="upDenoise"><button data-v="off" data-t="dnOff"></button><button data-v="low" data-t="dnLow"></button><button data-v="high" data-t="dnHigh"></button></div>
+<div class="dim" id="upDevice" style="margin-top:10px"></div></div>
+<div class="card"><div class="row"><b style="flex:1" id="upCount"></b><button class="small" id="upAll" data-t="selectAll"></button></div><div class="uplist" id="upList"></div></div>
+<div class="card" id="upJob" hidden><div id="upMsg"></div><progress id="upProg" max="100" value="0" style="margin-top:8px"></progress><div class="dim" id="upCur"></div><div id="upResults" style="margin-top:8px"></div></div>
+<div class="row end"><button id="upCancel" hidden data-t="cancel"></button><button id="upStart" class="primary" data-t="upStart"></button></div>
 </section>
 </main>
 <div id="bar" hidden><div class="row"><button id="suggest" data-t="suggest"></button><button id="clear" data-t="clear"></button><span class="grow"></span>
 <button id="trash" class="danger" disabled data-t="toTrash"></button></div><div class="dim" id="sel" style="max-width:1100px;margin:4px auto 0"></div></div>
-<div id="view" hidden><div class="row" id="vinfo"></div><img id="vimg" alt=""><div class="row"><button id="vcmp" data-t="vcmp"></button><button id="vsel" data-t="vsel"></button><button id="vclose" data-t="close"></button></div></div>
+<div id="view" hidden><div class="row" id="vinfo"></div><img id="vsingle" alt="">
+<div id="vcmpBox" hidden><img id="vA" alt=""><img id="vB" alt=""><div id="vline"></div><div id="vknob">‹ ›</div><div class="pill"><span data-t="thisOne"></span><span data-t="refOne"></span></div></div>
+<div class="row"><button id="vcmp" data-t="vcmp"></button><button id="vslide" data-t="vslide"></button><button id="vsel" data-t="vsel"></button><button id="vup" hidden data-t="vup"></button><button id="vclose" data-t="close"></button></div></div>
+<div id="fp" class="overlay" hidden><div class="box"><b data-t="pickFolder"></b><div class="dim" id="fpPath" style="margin:6px 0"></div><div class="dirs" id="fpDirs" style="flex:1;max-height:50vh"></div>
+<div class="row end" style="margin-top:12px"><button id="fpNo" data-t="cancel"></button><button id="fpYes" class="primary" data-t="chooseThis"></button></div></div></div>
 <div id="dlg" class="overlay" hidden><div class="box"><div id="dlgMsg"></div><div class="row end"><button id="dlgNo"></button><button id="dlgYes" class="primary"></button></div></div></div>
 <script>
 const I18N={
 'zh-Hant':{appName:'重複圖片清理',settings:'設定',permTitle:'需要檔案存取權限',permText:'為了讀取手機裡的圖片並把重複的移到回收區，請在系統設定中允許「所有檔案存取權」。',permBtn:'前往授權',
  folder:'要掃描的資料夾',pathPh:'選擇或輸入資料夾路徑',browse:'瀏覽',range:'相似範圍',strict:'嚴格',normal:'標準',loose:'寬鬆',cancel:'取消',scan:'開始掃描',ok:'確定',
- k_keep:'建議保留',k_exact:'完全相同',k_same:'同圖低畫質',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整體相似',lg_keep:'畫質最好的一張',lg_safe:'可放心刪',lg_check:'請自己確認',
+ th_6:'只列出幾乎一模一樣的圖片，最不容易誤判',th_10:'建議設定：重複、低畫質版與明顯的差分都會列出',th_14:'連構圖相近的圖片也列出，需要自己多檢查',
+ k_keep:'建議保留',k_exact:'完全相同',k_same:'同圖低畫質',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整體相似',k_rotated:'旋轉／鏡像',lg_keep:'依保留規則選出',lg_safe:'可放心刪',lg_check:'請自己確認',
  restore:'全部還原',empty:'永久刪除',prev:'上一頁',next:'下一頁',language:'語言',version:'版本號碼',checkUpdate:'檢查更新',install:'下載並安裝',
- suggest:'勾選建議項',clear:'清除',toTrash:'移到回收區',vcmp:'切換對照圖',vsel:'勾選 / 取消',close:'關閉',
+ suggest:'勾選建議項',clear:'清除',toTrash:'移到回收區',vcmp:'切換對照圖',vslide:'疊圖比對',vsingle:'單張檢視',vsel:'勾選 / 取消',vup:'超解析度',close:'關閉',thisOne:'這張',refOne:'對照',
  sc_pictures:'圖片',sc_camera:'相機',sc_download:'下載',sc_screenshots:'截圖',sc_all:'全部檔案',sc_desktop:'桌面',sc_home:'家目錄',
  up:'⬆ 上一層',noSub:'這裡沒有子資料夾',selNone:'尚未勾選',selN:'已勾選 {n} 個，共 {size}',compare:'【對照圖】',checked:'✔ 已勾選',refN:'對照 {n}・',
  noDup:'🎉 沒有找到重複或相似的圖片',groupN:'第 {n} 組・{c} 張',notDup:'這組不是重複',
- ph_list:'列出檔案',ph_analyze:'分析圖片',ph_compare:'比對相似圖片',
- m_done:'掃描完成：共 {files} 張圖片，找到 {groups} 組',m_cancelled:'已取消（分析過的圖片有記錄，下次會更快）',m_failed:'掃描失敗：{error}',safe:'可放心清理：{n} 個，{size}',
+ ph_list:'列出檔案',ph_analyze:'分析圖片',ph_compare:'比對相似圖片',ph_load:'載入上次的結果',
+ m_done:'掃描完成：共 {files} 張圖片，找到 {groups} 組',m_loaded:'已載入上次的掃描結果（{date}），找到 {groups} 組',m_cancelled:'已取消（分析過的圖片有記錄，下次會更快）',m_failed:'掃描失敗：{error}',
+ m_shareDone:'找到 {n} 張與「{name}」重複或相似的圖片',m_shareNone:'沒有找到與「{name}」相似的圖片',safe:'可放心清理：{n} 個，{size}',
  errsN:'{n} 個檔案讀不了（已略過）',trashN:'回收區：{n} 個檔案',
  needFolder:'請先選擇要掃描的資料夾',noSafe:'沒有可放心刪除的項目，差分和相似圖請自己判斷',
  askTrash:'把 {n} 個檔案移到回收區？\n之後可以全部還原。',askWhole:'注意：有 {n} 組「整組都被勾選」，移走後那幾組一張都不留。\n確定嗎？',stillMove:'仍要移走',
  failedN:'{n} 個檔案沒有移動：',restored:'已還原 {n} 個檔案。',restSkip:'{n} 個因原位置有同名檔而留在回收區。',rescan:'請重新掃描以更新清單。',
  askEmpty:'永久刪除回收區內所有檔案？\n這個動作無法復原！',
+ lowResAsk:'保留下來的圖片中，有 {n} 張解析度很低（例如 {ex}）。\n要進入超解析度模式放大嗎？',goUpscale:'前往超解析度',later:'稍後',
  u_checking:'正在檢查…',u_latest:'目前已是最新版本（{v}）',u_available:'有新版本 {v}（目前 {c}）',u_downloading:'下載中… {p}%',u_installing:'下載完成，請在系統視窗中按「安裝」',
  u_needPermission:'請允許本 App「安裝未知應用程式」，回來後再按一次「下載並安裝」',u_error:'更新失敗：{m}',u_browser:'已在新分頁開啟下載頁面',
  ue_network:'無法連線，請檢查網路',ue_timeout:'連線逾時，請稍後再試',ue_noRelease:'目前還沒有發布任何版本',ue_http:'伺服器回應錯誤（{d}）',ue_notThisApp:'下載的檔案不是這個 App 的安裝檔',
  ue_notNewer:'下載的版本沒有比較新',ue_redirect:'下載網址異常',ue_storage:'無法寫入暫存檔',ue_unknown:'發生未知錯誤（{d}）',
- e_noFolder:'找不到這個資料夾',e_isTrash:'不能掃描回收區',e_busy:'正在掃描中，請稍候',e_trashLink:'回收區是捷徑，為安全起見停止操作',e_modified:'掃描後檔案已被修改，請重新掃描',
- e_notReady:'請先選擇資料夾並等掃描完成',e_badUrl:'網址不正確，請重新開啟 App',e_notFound:'找不到項目，請重新掃描',e_badName:'檔名編碼異常，請先重新命名',e_cannotOpen:'沒有權限打開這個資料夾',e_generic:'發生錯誤：{detail}',e_net:'無法連線到程式核心，請重新開啟 App'},
+ e_noFolder:'找不到這個資料夾',e_isTrash:'不能掃描回收區',e_busy:'目前有工作正在進行，請稍候',e_trashLink:'回收區是捷徑，為安全起見停止操作',e_modified:'掃描後檔案已被修改，請重新掃描',
+ e_notReady:'請先選擇資料夾並等掃描完成',e_badUrl:'網址不正確，請重新開啟 App',e_notFound:'找不到項目，請重新掃描',e_badName:'檔名編碼異常，請先重新命名',e_cannotOpen:'沒有權限打開這個資料夾',
+ e_noFile:'找不到分享的圖片',e_noUpscale:'這個版本無法使用超解析度',e_tooLarge:'圖片太大，放大後會超過 3600 萬像素，請改用 2×',e_upscaleFailed:'放大失敗（可能是記憶體不足，請改用 2× 再試）',
+ e_generic:'發生錯誤：{detail}',e_net:'無法連線到程式核心，請重新開啟 App',
+ statsTitle:'清理統計',reset:'重設',st_scans:'掃描次數',st_scanned:'掃描過的圖片',st_trashed:'移到回收區',st_deleted:'永久刪除',st_restored:'已還原',st_upscaled:'超解析度',askResetStats:'把清理統計歸零？',
+ general:'一般',thumbSize:'縮圖大小',thumbS:'小',thumbM:'中',thumbL:'大',scanSettings:'掃描',
+ rotation:'偵測旋轉／鏡像的重複圖',rotationHint:'找出被轉向或左右翻轉的同一張圖，掃描會稍微慢一點',
+ excludes:'排除的資料夾',excludesHint:'這些資料夾（含子資料夾）不會被掃描',add:'新增',noneYet:'尚未設定',remove:'移除',
+ keepTitle:'保留規則',prefer:'優先保留的資料夾',preferHint:'同一組裡，放在這些資料夾的圖片會優先保留',
+ r_resolution:'解析度最高',r_resolutionHint:'畫質最好的那張（建議）',r_size:'檔案最大',r_sizeHint:'通常壓縮最少',
+ r_oldest:'最早的',r_oldestHint:'保留最先存在的那張；可能保留到畫質較差的版本',r_newest:'最新的',r_newestHint:'保留最近修改的那張；可能保留到畫質較差的版本',
+ dataTitle:'結果與回收區',keepResults:'保留掃描結果',keepResultsHint:'重開 App 後自動載入上次的結果，不用重新掃描',
+ autoClean:'回收區自動清空',autoCleanHint:'移到回收區超過 30 天的檔案會自動永久刪除',about:'關於',
+ pickFolder:'選擇資料夾',chooseThis:'選擇這個資料夾',ruleChanged:'保留規則已更新，重新掃描後生效',
+ upTitle:'超解析度',upIntro:'放大並修復低畫質圖片。結果另存成新檔（檔名加上模型與倍率），原圖不會被修改。',upModel:'模型',upScale:'倍率',upDenoise:'去噪',
+ um_realcugan:'動漫圖效果通常較好（建議）',um_waifu2x:'較保守，線條較柔和',dnOff:'關',dnLow:'低',dnHigh:'高',
+ upGpu:'使用手機 GPU 加速',upCpu:'這台裝置無法使用 GPU，會用 CPU 處理（較慢）',upCount:'已選 {n} / {t} 張',selectAll:'全選',upStart:'開始放大',
+ upRunning:'處理中… {d} / {t}',upDone:'完成：成功 {ok} 張，失敗 {f} 張',upNone:'請至少選一張圖片',upOk:'✔ {name} → {out}'},
 'zh-Hans':{appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
  folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
- k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',lg_keep:'画质最好的一张',lg_safe:'可放心删',lg_check:'请自己确认',
+ th_6:'只列出几乎一模一样的图片，最不容易误判',th_10:'推荐设置：重复、低画质版与明显的差分都会列出',th_14:'连构图相近的图片也列出，需要自己多检查',
+ k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',k_rotated:'旋转／镜像',lg_keep:'按保留规则选出',lg_safe:'可放心删',lg_check:'请自己确认',
  restore:'全部还原',empty:'永久删除',prev:'上一页',next:'下一页',language:'语言',version:'版本号',checkUpdate:'检查更新',install:'下载并安装',
- suggest:'勾选建议项',clear:'清除',toTrash:'移到回收区',vcmp:'切换对照图',vsel:'勾选 / 取消',close:'关闭',
+ suggest:'勾选建议项',clear:'清除',toTrash:'移到回收区',vcmp:'切换对照图',vslide:'叠图比对',vsingle:'单张查看',vsel:'勾选 / 取消',vup:'超分辨率',close:'关闭',thisOne:'这张',refOne:'对照',
  sc_pictures:'图片',sc_camera:'相机',sc_download:'下载',sc_screenshots:'截图',sc_all:'全部文件',sc_desktop:'桌面',sc_home:'主目录',
  up:'⬆ 上一级',noSub:'这里没有子文件夹',selNone:'尚未勾选',selN:'已勾选 {n} 个，共 {size}',compare:'【对照图】',checked:'✔ 已勾选',refN:'对照 {n}・',
  noDup:'🎉 没有找到重复或相似的图片',groupN:'第 {n} 组・{c} 张',notDup:'这组不是重复',
- ph_list:'列出文件',ph_analyze:'分析图片',ph_compare:'比对相似图片',
- m_done:'扫描完成：共 {files} 张图片，找到 {groups} 组',m_cancelled:'已取消（分析过的图片有记录，下次会更快）',m_failed:'扫描失败：{error}',safe:'可放心清理：{n} 个，{size}',
+ ph_list:'列出文件',ph_analyze:'分析图片',ph_compare:'比对相似图片',ph_load:'载入上次的结果',
+ m_done:'扫描完成：共 {files} 张图片，找到 {groups} 组',m_loaded:'已载入上次的扫描结果（{date}），找到 {groups} 组',m_cancelled:'已取消（分析过的图片有记录，下次会更快）',m_failed:'扫描失败：{error}',
+ m_shareDone:'找到 {n} 张与“{name}”重复或相似的图片',m_shareNone:'没有找到与“{name}”相似的图片',safe:'可放心清理：{n} 个，{size}',
  errsN:'{n} 个文件无法读取（已跳过）',trashN:'回收区：{n} 个文件',
  needFolder:'请先选择要扫描的文件夹',noSafe:'没有可放心删除的项目，差分和相似图请自己判断',
  askTrash:'把 {n} 个文件移到回收区？\n之后可以全部还原。',askWhole:'注意：有 {n} 组“整组都被勾选”，移走后那几组一张都不留。\n确定吗？',stillMove:'仍要移走',
  failedN:'{n} 个文件没有移动：',restored:'已还原 {n} 个文件。',restSkip:'{n} 个因原位置有同名文件而留在回收区。',rescan:'请重新扫描以更新列表。',
  askEmpty:'永久删除回收区内所有文件？\n此操作无法撤销！',
+ lowResAsk:'保留下来的图片中，有 {n} 张分辨率很低（例如 {ex}）。\n要进入超分辨率模式放大吗？',goUpscale:'前往超分辨率',later:'稍后',
  u_checking:'正在检查…',u_latest:'当前已是最新版本（{v}）',u_available:'有新版本 {v}（当前 {c}）',u_downloading:'下载中… {p}%',u_installing:'下载完成，请在系统窗口中点击“安装”',
  u_needPermission:'请允许本 App“安装未知应用”，返回后再点一次“下载并安装”',u_error:'更新失败：{m}',u_browser:'已在新标签页打开下载页面',
  ue_network:'无法连接，请检查网络',ue_timeout:'连接超时，请稍后再试',ue_noRelease:'目前还没有发布任何版本',ue_http:'服务器返回错误（{d}）',ue_notThisApp:'下载的文件不是本 App 的安装包',
  ue_notNewer:'下载的版本并不更新',ue_redirect:'下载地址异常',ue_storage:'无法写入临时文件',ue_unknown:'发生未知错误（{d}）',
- e_noFolder:'找不到这个文件夹',e_isTrash:'不能扫描回收区',e_busy:'正在扫描中，请稍候',e_trashLink:'回收区是快捷方式，为安全起见停止操作',e_modified:'扫描后文件已被修改，请重新扫描',
- e_notReady:'请先选择文件夹并等扫描完成',e_badUrl:'网址不正确，请重新打开 App',e_notFound:'找不到项目，请重新扫描',e_badName:'文件名编码异常，请先重命名',e_cannotOpen:'没有权限打开这个文件夹',e_generic:'发生错误：{detail}',e_net:'无法连接到程序核心，请重新打开 App'},
+ e_noFolder:'找不到这个文件夹',e_isTrash:'不能扫描回收区',e_busy:'目前有任务正在进行，请稍候',e_trashLink:'回收区是快捷方式，为安全起见停止操作',e_modified:'扫描后文件已被修改，请重新扫描',
+ e_notReady:'请先选择文件夹并等扫描完成',e_badUrl:'网址不正确，请重新打开 App',e_notFound:'找不到项目，请重新扫描',e_badName:'文件名编码异常，请先重命名',e_cannotOpen:'没有权限打开这个文件夹',
+ e_noFile:'找不到分享的图片',e_noUpscale:'这个版本无法使用超分辨率',e_tooLarge:'图片太大，放大后会超过 3600 万像素，请改用 2×',e_upscaleFailed:'放大失败（可能是内存不足，请改用 2× 再试）',
+ e_generic:'发生错误：{detail}',e_net:'无法连接到程序核心，请重新打开 App',
+ statsTitle:'清理统计',reset:'重置',st_scans:'扫描次数',st_scanned:'扫描过的图片',st_trashed:'移到回收区',st_deleted:'永久删除',st_restored:'已还原',st_upscaled:'超分辨率',askResetStats:'把清理统计归零？',
+ general:'通用',thumbSize:'缩略图大小',thumbS:'小',thumbM:'中',thumbL:'大',scanSettings:'扫描',
+ rotation:'检测旋转／镜像的重复图',rotationHint:'找出被转向或左右翻转的同一张图，扫描会稍微慢一点',
+ excludes:'排除的文件夹',excludesHint:'这些文件夹（含子文件夹）不会被扫描',add:'添加',noneYet:'尚未设置',remove:'移除',
+ keepTitle:'保留规则',prefer:'优先保留的文件夹',preferHint:'同一组里，放在这些文件夹的图片会优先保留',
+ r_resolution:'分辨率最高',r_resolutionHint:'画质最好的那张（推荐）',r_size:'文件最大',r_sizeHint:'通常压缩最少',
+ r_oldest:'最早的',r_oldestHint:'保留最先存在的那张；可能保留到画质较差的版本',r_newest:'最新的',r_newestHint:'保留最近修改的那张；可能保留到画质较差的版本',
+ dataTitle:'结果与回收区',keepResults:'保留扫描结果',keepResultsHint:'重新打开 App 后自动载入上次的结果，不用重新扫描',
+ autoClean:'回收区自动清空',autoCleanHint:'移到回收区超过 30 天的文件会自动永久删除',about:'关于',
+ pickFolder:'选择文件夹',chooseThis:'选择这个文件夹',ruleChanged:'保留规则已更新，重新扫描后生效',
+ upTitle:'超分辨率',upIntro:'放大并修复低画质图片。结果另存为新文件（文件名加上模型与倍率），原图不会被修改。',upModel:'模型',upScale:'倍率',upDenoise:'降噪',
+ um_realcugan:'动漫图效果通常较好（推荐）',um_waifu2x:'较保守，线条较柔和',dnOff:'关',dnLow:'低',dnHigh:'高',
+ upGpu:'使用手机 GPU 加速',upCpu:'这台设备无法使用 GPU，会用 CPU 处理（较慢）',upCount:'已选 {n} / {t} 张',selectAll:'全选',upStart:'开始放大',
+ upRunning:'处理中… {d} / {t}',upDone:'完成：成功 {ok} 张，失败 {f} 张',upNone:'请至少选一张图片',upOk:'✔ {name} → {out}'},
 'en':{appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
  folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
- k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',lg_keep:'best quality',lg_safe:'safe to delete',lg_check:'check yourself',
+ th_6:'Only near-identical images; fewest false matches',th_10:'Recommended: duplicates, lower-quality copies and clear variants',th_14:'Also lists images with similar composition; review carefully',
+ k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',k_rotated:'Rotated / mirrored',lg_keep:'chosen by keep rule',lg_safe:'safe to delete',lg_check:'check yourself',
  restore:'Restore all',empty:'Delete forever',prev:'Previous',next:'Next',language:'Language',version:'Version',checkUpdate:'Check for updates',install:'Download & install',
- suggest:'Select suggested',clear:'Clear',toTrash:'Move to trash',vcmp:'Show reference',vsel:'Select / unselect',close:'Close',
+ suggest:'Select suggested',clear:'Clear',toTrash:'Move to trash',vcmp:'Show reference',vslide:'Overlay compare',vsingle:'Single view',vsel:'Select / unselect',vup:'Upscale',close:'Close',thisOne:'This',refOne:'Reference',
  sc_pictures:'Pictures',sc_camera:'Camera',sc_download:'Downloads',sc_screenshots:'Screenshots',sc_all:'All files',sc_desktop:'Desktop',sc_home:'Home',
  up:'⬆ Up one level',noSub:'No subfolders here',selNone:'Nothing selected',selN:'{n} selected, {size}',compare:'[Reference] ',checked:'✔ Selected',refN:'vs {n} · ',
  noDup:'🎉 No duplicate or similar images found',groupN:'Group {n} · {c} images',notDup:'Not duplicates',
- ph_list:'Listing files',ph_analyze:'Analyzing images',ph_compare:'Comparing images',
- m_done:'Scan complete: {files} images, {groups} groups found',m_cancelled:'Cancelled (analyzed images are cached, next scan will be faster)',m_failed:'Scan failed: {error}',safe:'Safe to clean: {n} files, {size}',
+ ph_list:'Listing files',ph_analyze:'Analyzing images',ph_compare:'Comparing images',ph_load:'Loading last results',
+ m_done:'Scan complete: {files} images, {groups} groups found',m_loaded:'Loaded the last scan results ({date}), {groups} groups',m_cancelled:'Cancelled (analyzed images are cached, next scan will be faster)',m_failed:'Scan failed: {error}',
+ m_shareDone:'Found {n} images duplicating or similar to "{name}"',m_shareNone:'No images similar to "{name}" were found',safe:'Safe to clean: {n} files, {size}',
  errsN:'{n} files could not be read (skipped)',trashN:'Trash: {n} files',
  needFolder:'Please choose a folder to scan first',noSafe:'Nothing is safe to delete automatically; please review variants and similar images yourself',
  askTrash:'Move {n} files to the trash folder?\nYou can restore them later.',askWhole:'Warning: in {n} groups every image is selected, so nothing will be left in those groups.\nContinue?',stillMove:'Move anyway',
  failedN:'{n} files were not moved:',restored:'Restored {n} files.',restSkip:'{n} stayed in the trash because a file with the same name already exists.',rescan:'Please scan again to refresh the list.',
  askEmpty:'Permanently delete everything in the trash folder?\nThis cannot be undone!',
+ lowResAsk:'{n} of the images you kept have a low resolution (e.g. {ex}).\nOpen super-resolution to upscale them?',goUpscale:'Open super-resolution',later:'Later',
  u_checking:'Checking…',u_latest:'You have the latest version ({v})',u_available:'New version {v} available (current {c})',u_downloading:'Downloading… {p}%',u_installing:'Downloaded. Tap "Install" in the system dialog.',
  u_needPermission:'Please allow this app to "install unknown apps", then come back and tap "Download & install" again',u_error:'Update failed: {m}',u_browser:'Opened the download page in a new tab',
  ue_network:'No connection, please check your network',ue_timeout:'Connection timed out, please try again later',ue_noRelease:'No version has been released yet',ue_http:'Server error ({d})',ue_notThisApp:'The downloaded file is not an installer for this app',
  ue_notNewer:'The downloaded version is not newer',ue_redirect:'Unexpected download address',ue_storage:'Could not write the temporary file',ue_unknown:'Unknown error ({d})',
- e_noFolder:'Folder not found',e_isTrash:'The trash folder cannot be scanned',e_busy:'A scan is running, please wait',e_trashLink:'The trash folder is a link; stopped for safety',e_modified:'The file changed after scanning; please scan again',
- e_notReady:'Choose a folder and wait for the scan to finish first',e_badUrl:'Invalid address, please reopen the app',e_notFound:'Item not found, please scan again',e_badName:'Invalid file name encoding; please rename the file',e_cannotOpen:'No permission to open this folder',e_generic:'Error: {detail}',e_net:'Cannot reach the app core, please reopen the app'}};
+ e_noFolder:'Folder not found',e_isTrash:'The trash folder cannot be scanned',e_busy:'Another task is running, please wait',e_trashLink:'The trash folder is a link; stopped for safety',e_modified:'The file changed after scanning; please scan again',
+ e_notReady:'Choose a folder and wait for the scan to finish first',e_badUrl:'Invalid address, please reopen the app',e_notFound:'Item not found, please scan again',e_badName:'Invalid file name encoding; please rename the file',e_cannotOpen:'No permission to open this folder',
+ e_noFile:'The shared image could not be found',e_noUpscale:'Super-resolution is not available in this version',e_tooLarge:'Image too large: the result would exceed 36 megapixels; try 2×',e_upscaleFailed:'Upscaling failed (possibly out of memory; try 2×)',
+ e_generic:'Error: {detail}',e_net:'Cannot reach the app core, please reopen the app',
+ statsTitle:'Cleanup stats',reset:'Reset',st_scans:'Scans',st_scanned:'Images scanned',st_trashed:'Moved to trash',st_deleted:'Deleted forever',st_restored:'Restored',st_upscaled:'Upscaled',askResetStats:'Reset the cleanup stats to zero?',
+ general:'General',thumbSize:'Thumbnail size',thumbS:'Small',thumbM:'Medium',thumbL:'Large',scanSettings:'Scanning',
+ rotation:'Detect rotated / mirrored duplicates',rotationHint:'Finds the same image turned or flipped; scanning is slightly slower',
+ excludes:'Excluded folders',excludesHint:'These folders (and their subfolders) are never scanned',add:'Add',noneYet:'None yet',remove:'Remove',
+ keepTitle:'Keep rule',prefer:'Preferred folders',preferHint:'Within a group, images in these folders are kept first',
+ r_resolution:'Highest resolution',r_resolutionHint:'The best-quality image (recommended)',r_size:'Largest file',r_sizeHint:'Usually the least compressed',
+ r_oldest:'Oldest',r_oldestHint:'Keeps the earliest file; may keep a lower-quality copy',r_newest:'Newest',r_newestHint:'Keeps the most recently modified file; may keep a lower-quality copy',
+ dataTitle:'Results & trash',keepResults:'Keep scan results',keepResultsHint:'Reload the last results when the app reopens, without scanning again',
+ autoClean:'Auto-empty trash',autoCleanHint:'Files in the trash for more than 30 days are deleted permanently',about:'About',
+ pickFolder:'Choose a folder',chooseThis:'Choose this folder',ruleChanged:'Keep rule updated; it applies from the next scan',
+ upTitle:'Super-resolution',upIntro:'Upscale and clean up low-quality images. Results are saved as new files (model and scale added to the name); originals are not changed.',upModel:'Model',upScale:'Scale',upDenoise:'Denoise',
+ um_realcugan:'Usually better for anime art (recommended)',um_waifu2x:'More conservative, softer lines',dnOff:'Off',dnLow:'Low',dnHigh:'High',
+ upGpu:'Using the phone GPU',upCpu:'GPU not available on this device; using the CPU (slower)',upCount:'{n} / {t} selected',selectAll:'Select all',upStart:'Start',
+ upRunning:'Working… {d} / {t}',upDone:'Done: {ok} succeeded, {f} failed',upNone:'Please select at least one image',upOk:'✔ {name} → {out}'}};
 const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelector(s),PER=20,APP=window.ImgdedupApp||null;
-const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar'};
-let L='zh-Hant',langLoaded=false,sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,stateCache={},lastUpd=null,chipData=[];
+const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar',rotated:'k_rotated'};
+const RULES=['resolution','size','oldest','newest'],CELL={s:'104px',m:'150px',l:'220px'};
+let L='zh-Hant',langLoaded=false,sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,
+ stateCache={},lastUpd=null,chipData=[],cfg={},upItems=[],upSel=new Set(),upOpt={model:'realcugan',scale:2,denoise:'low'},jobWasRunning=false,fpResolve=null,fpPath='';
 function detectLang(){const n=(navigator.language||'').toLowerCase();if(n.startsWith('zh'))return /cn|sg|hans/.test(n)?'zh-Hans':'zh-Hant';return n?'en':'zh-Hant'}
 function t(k,a){let s=(I18N[L]&&I18N[L][k])||I18N['zh-Hant'][k]||k;if(a)for(const x in a)s=s.split('{'+x+'}').join(a[x]);return s}
-const mb=n=>(n/1048576).toFixed(n<10485760?2:1)+' MB';
+const mb=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GB':(n/1048576).toFixed(n<10485760?2:1)+' MB';
 class AppError extends Error{constructor(code,args){super(code);this.code=code;this.args=args||{}}}
 async function api(u,body){let r;try{r=await fetch(u,{method:body?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})}catch(e){throw new AppError('net')}
  let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new AppError(j.code||'generic',j.args||{detail:r.status});return j}
 function errText(e){return e instanceof AppError?t('e_'+e.code,e.args):t('e_generic',{detail:e.message})}
 function ask(msg,o={}){return new Promise(r=>{if(dlgResolve)dlgResolve(false);dlgResolve=r;$('#dlgMsg').textContent=msg;const y=$('#dlgYes');y.textContent=o.ok||t('ok');y.className=o.danger?'danger':'primary';
- $('#dlgNo').textContent=t('cancel');$('#dlgNo').hidden=o.cancel===null;$('#dlg').hidden=false})}
+ $('#dlgNo').textContent=o.cancel||t('cancel');$('#dlgNo').hidden=o.cancel===null;$('#dlg').hidden=false})}
 const tell=m=>ask(m,{cancel:null});
 function closeDlg(v){$('#dlg').hidden=true;const r=dlgResolve;dlgResolve=null;if(r)r(v)}
 const run=fn=>async(...a)=>{try{await fn(...a)}catch(e){tell(errText(e))}};
 function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props||{});e.append(...kids);return e}
 const src=(kind,id)=>`/${kind}?id=${id}&t=${T}`;
-const scanMedia=r=>{if(APP&&r&&r.changed&&r.changed.length)try{APP.mediaScan(JSON.stringify(r.changed))}catch(e){}};
+const scanMedia=list=>{if(APP&&list&&list.length)try{APP.mediaScan(JSON.stringify(list))}catch(e){}};
+function segPaint(box,val){for(const b of box.querySelectorAll('button'))b.classList.toggle('on',(b.dataset.v||b.dataset.lang)===String(val))}
+function fmtDate(sec){try{return new Date(sec*1000).toLocaleString(L==='en'?'en':L==='zh-Hans'?'zh-CN':'zh-TW',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}catch(e){return ''}}
+// ── 頁面切換 ──
+let current='home';
+function show(name){current=name;for(const s of ['home','settings','upscale'])$('#'+s).hidden=s!==name;$('#gear').hidden=name!=='home';$('#back').hidden=name==='home';
+ $('#title').textContent=name==='home'?t('appName'):name==='settings'?t('settings'):t('upTitle');
+ $('#bar').hidden=name!=='home'||!stateCache.groups||stateCache.scanning;scrollTo(0,0);if(name==='settings')paintSettings();if(name==='upscale')paintUpscale()}
 // ── 語言 ──
 function applyLang(){document.documentElement.lang=L;for(const e of document.querySelectorAll('[data-t]'))e.textContent=t(e.dataset.t);
- $('#path').placeholder=t('pathPh');document.title=t('appName');$('#title').textContent=$('#settings').hidden?t('appName'):t('settings');
- for(const b of document.querySelectorAll('#langs button'))b.classList.toggle('on',b.dataset.lang===L);
- paintChips();paintSel();if(lastUpd)paintUpdate(lastUpd);if(stateCache.version)paintState(stateCache);if(files.size)run(loadGroups)();if(view&&!$('#view').hidden)paintView()}
-async function setLang(l){L=l;applyLang();if(APP)try{APP.setLanguage(l)}catch(e){}await api('/api/lang',{lang:l})}
+ $('#path').placeholder=t('pathPh');document.title=t('appName');show(current);segPaint($('#langs'),L);
+ paintChips();paintSel();paintThreshold();if(lastUpd)paintUpdate(lastUpd);if(stateCache.version)paintState(stateCache);if(files.size)run(loadGroups)();if(view&&!$('#view').hidden)paintView()}
+async function setLang(l){L=l;applyLang();if(APP)try{APP.setLanguage(l)}catch(e){}await saveSetting({lang:l})}
+async function saveSetting(patch){cfg=await api('/api/settings',patch);stateCache.settings=cfg;applyCfg()}
+function applyCfg(){document.documentElement.style.setProperty('--cell',CELL[cfg.thumb]||CELL.m);paintThreshold();if(current==='settings')paintSettings()}
+// ── 相似範圍 ──
+function paintThreshold(){const v=cfg.threshold||10;segPaint($('#thSeg'),v);$('#thHint').textContent=t('th_'+v)}
 // ── 資料夾 ──
 async function browse(p){const d=await api('/api/ls?path='+encodeURIComponent(p));if(d.path)$('#path').value=d.path;const box=$('#dirs');box.hidden=false;box.replaceChildren();
  if(d.parent)box.append(el('button',{textContent:t('up'),onclick:run(()=>browse(d.parent))}));
@@ -779,47 +1340,87 @@ async function browse(p){const d=await api('/api/ls?path='+encodeURIComponent(p)
  if(!d.dirs.length)box.append(el('div',{className:'empty',textContent:t('noSub')}))}
 function paintChips(){$('#chips').replaceChildren(...chipData.map(x=>el('button',{className:'chip',textContent:t('sc_'+x.name),onclick:run(()=>browse(x.path))})))}
 async function loadChips(){chipData=await api('/api/shortcuts');paintChips()}
+// 通用資料夾選擇視窗
+async function fpGo(p){const d=await api('/api/ls?path='+encodeURIComponent(p));fpPath=d.path;$('#fpPath').textContent=d.path;const box=$('#fpDirs');box.replaceChildren();
+ if(d.parent)box.append(el('button',{textContent:t('up'),onclick:run(()=>fpGo(d.parent))}));
+ for(const x of d.dirs)box.append(el('button',{textContent:'📁 '+x.name,onclick:run(()=>fpGo(x.path))}));
+ if(!d.dirs.length)box.append(el('div',{className:'empty',textContent:t('noSub')}))}
+function pickFolder(start){return new Promise(async r=>{fpResolve=r;$('#fp').hidden=false;try{await fpGo(start||'')}catch(e){await fpGo('')}})}
+function closeFp(v){$('#fp').hidden=true;const r=fpResolve;fpResolve=null;if(r)r(v)}
 // ── 勾選與檢視 ──
 function paintSel(){let n=0;for(const s of sel.values())n+=s;$('#sel').textContent=sel.size?t('selN',{n:sel.size,size:mb(n)}):t('selNone');$('#trash').disabled=!sel.size;
  for(const c of document.querySelectorAll('.item')){const on=sel.has(+c.dataset.id);c.classList.toggle('on',on);c.querySelector('input').checked=on}}
 function toggle(f,on){if(on===undefined)on=!sel.has(f.id);on?sel.set(f.id,f.size):sel.delete(f.id);paintSel()}
-function openView(f){view={f,alt:false};$('#view').hidden=false;paintView()}
-function paintView(){const f=view.alt?files.get(view.f.ref_id):view.f;$('#vimg').src=src('full',f.id);
- $('#vinfo').textContent=`${view.alt?t('compare'):''}${t(KIND[f.kind])}　${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
- $('#vcmp').hidden=!files.has(view.f.ref_id)}
+function openView(f){view={f,alt:false,slide:false,x:50};$('#view').hidden=false;paintView()}
+function paintView(){const ref=files.get(view.f.partner),f=view.alt&&ref?ref:view.f;
+ $('#vinfo').textContent=view.slide&&ref?`${t('thisOne')}：${view.f.w}×${view.f.h}　${t('refOne')}：${ref.w}×${ref.h}\n${view.f.rel}`
+  :`${view.alt?t('compare'):''}${t(KIND[f.kind])}　${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
+ $('#vsingle').hidden=view.slide;$('#vcmpBox').hidden=!view.slide;
+ if(view.slide&&ref){$('#vA').src=src('full',view.f.id);$('#vB').src=src('full',ref.id);paintSlide()}else $('#vsingle').src=src('full',f.id);
+ $('#vcmp').hidden=!ref||view.slide;$('#vslide').hidden=!ref;$('#vslide').textContent=view.slide?t('vsingle'):t('vslide');
+ $('#vup').hidden=!stateCache.canUpscale||view.slide}
+function paintSlide(){const x=view.x;$('#vB').style.clipPath=`inset(0 0 0 ${x}%)`;$('#vline').style.left=x+'%';$('#vknob').style.left=x+'%'}
+function slideAt(e){const r=$('#vcmpBox').getBoundingClientRect();view.x=Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100));paintSlide()}
+{const box=$('#vcmpBox');let drag=false;box.addEventListener('pointerdown',e=>{drag=true;box.setPointerCapture(e.pointerId);slideAt(e)});
+ box.addEventListener('pointermove',e=>{if(drag)slideAt(e)});box.addEventListener('pointerup',()=>drag=false);box.addEventListener('pointercancel',()=>drag=false)}
 async function loadGroups(){const d=await api(`/api/groups?offset=${page*PER}&limit=${PER}`);total=d.total;
  if(page&&page*PER>=total){page=Math.max(0,Math.ceil(total/PER)-1);return loadGroups()}
  files=new Map();const box=$('#groups');box.replaceChildren();
- if(!total&&stateCache.message==='done')box.append(el('div',{className:'card empty',textContent:t('noDup')}));
+ if(!total&&['done','loaded'].includes(stateCache.message))box.append(el('div',{className:'card empty',textContent:t('noDup')}));
  d.groups.forEach((g,i)=>{const grid=el('div',{className:'grid'});const pos=new Map(g.files.map((f,k)=>[f.id,k+1]));
-  g.files.forEach((f,k)=>{files.set(f.id,f);const cb=el('input',{type:'checkbox',onchange:e=>toggle(f,e.target.checked)});
+  g.files.forEach((f,k)=>{f.partner=f.ref_id||(g.files.find(x=>x.ref_id===f.id)||{}).id;files.set(f.id,f);const cb=el('input',{type:'checkbox',onchange:e=>toggle(f,e.target.checked)});
    const ref=f.ref_id&&pos.has(f.ref_id)?t('refN',{n:pos.get(f.ref_id)}):'';
    const card=el('div',{className:'item'},el('img',{src:src('thumb',f.id),loading:'lazy',onclick:()=>openView(f)}),
     el('label',null,cb,`${k+1}. `,el('span',{className:'tag '+f.kind,textContent:t(KIND[f.kind])}),el('div',{className:'dim',textContent:`${ref}${f.w}×${f.h}・${mb(f.size)}`}),el('div',{className:'dim',textContent:f.rel})));
    card.dataset.id=f.id;grid.append(card)});
   box.append(el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:t('groupN',{n:page*PER+i+1,c:g.files.length}),style:'flex:1'}),
-   el('button',{textContent:t('notDup'),hidden:g.files.every(f=>f.kind==='keep'||f.kind==='exact'),onclick:run(async()=>{await api('/api/ignore',{gid:g.gid});for(const f of g.files)sel.delete(f.id);await refresh()})})),grid))});
+   el('button',{textContent:t('notDup'),className:'small',hidden:g.files.every(f=>f.kind==='keep'||f.kind==='exact'),onclick:run(async()=>{await api('/api/ignore',{gid:g.gid});for(const f of g.files)sel.delete(f.id);await refresh()})})),grid))});
  $('#pager').hidden=total<=PER;$('#pageN').textContent=`${page+1} / ${Math.max(1,Math.ceil(total/PER))}`;$('#prev').disabled=!page;$('#next').disabled=(page+1)*PER>=total;paintSel()}
 // ── 狀態 ──
 function paintState(s){$('#ver').textContent=APP?APP.version():s.version;
- $('#status').hidden=!s.root;$('#cancel').hidden=!s.scanning;$('#scan').disabled=s.scanning;$('#prog').hidden=!s.scanning;
- const a=Object.assign({groups:s.groups},s.messageArgs||{});
+ $('#status').hidden=!s.root;$('#cancel').hidden=!s.scanning||s.phase==='load';$('#scan').disabled=s.scanning;$('#prog').hidden=!s.scanning;
+ const a=Object.assign({groups:s.groups},s.messageArgs||{});if(a.time)a.date=fmtDate(a.time);
  $('#msg').textContent=s.scanning?`${t('ph_'+s.phase)}… ${s.total?s.done+' / '+s.total:''}`:(s.message?t('m_'+s.message,a):'')+(s.suggested?'\n'+t('safe',{n:s.suggested,size:mb(s.suggestedBytes)}):'');
  $('#legend').hidden=s.scanning||!s.groups;
  if(s.total){$('#prog').max=s.total;$('#prog').value=s.done}else $('#prog').removeAttribute('value');
  $('#errs').hidden=!s.errorCount;$('#errs summary').textContent=t('errsN',{n:s.errorCount});$('#errs div').textContent=s.errors.map(e=>e.rel+'：'+(e.code?t('e_'+e.code):e.error)).join('；');
  $('#trashRow').hidden=s.scanning||!s.trash;$('#trashN').textContent=t('trashN',{n:s.trash});
- $('#bar').hidden=s.scanning||!s.groups||!$('#settings').hidden}
-async function poll(){const s=await api('/api/state');stateCache=s;releases=s.releases;
- if(!langLoaded){langLoaded=true;L=s.lang||detectLang();applyLang();if(APP)try{APP.setLanguage(L)}catch(e){}}
+ $('#bar').hidden=s.scanning||!s.groups||current!=='home';if(current==='settings')paintStats();if(current==='upscale')paintJob()}
+async function poll(){const s=await api('/api/state');stateCache=s;releases=s.releases;cfg=s.settings;
+ if(!langLoaded){langLoaded=true;L=cfg.lang||detectLang();applyCfg();applyLang();if(APP)try{APP.setLanguage(L)}catch(e){}}
  if(s.root&&!$('#path').value)$('#path').value=s.root;paintState(s);
- if(APP&&s.scanning!==busy){busy=s.scanning;try{APP.setBusy(busy)}catch(e){}}
- clearTimeout(timer);if(s.scanning)timer=setTimeout(run(poll),700);else if(last||!$('#groups').childElementCount)await loadGroups();last=s.scanning}
+ const working=s.scanning||!!(s.job&&s.job.running);
+ if(APP&&working!==busy){busy=working;try{APP.setBusy(busy)}catch(e){}}
+ if(s.job&&!s.job.running&&jobWasRunning){jobWasRunning=false;scanMedia(s.job.changed)}
+ if(s.job&&s.job.running)jobWasRunning=true;
+ clearTimeout(timer);if(working)timer=setTimeout(run(poll),700);else if(last||!$('#groups').childElementCount)await loadGroups();last=s.scanning}
 async function refresh(){await poll();await loadGroups()}
 function checkPerm(){if(!APP)return true;const ok=APP.hasStorage();$('#perm').hidden=ok;$('#pick').hidden=!ok;if(ok&&!chipData.length)run(loadChips)();return ok}
-// ── 設定與更新 ──
-function showSettings(on){$('#home').hidden=on;$('#settings').hidden=!on;$('#gear').hidden=on;$('#back').hidden=!on;$('#title').textContent=on?t('settings'):t('appName');
- $('#bar').hidden=on||!stateCache.groups||stateCache.scanning;scrollTo(0,0)}
+// ── 設定頁 ──
+function paintStats(){const s=stateCache.stats||{};const cell=(k,v)=>el('div',{className:'stat'},el('b',{textContent:v}),el('span',{textContent:t(k)}));
+ $('#stats').replaceChildren(cell('st_scans',s.scans||0),cell('st_scanned',s.scanned||0),cell('st_trashed',`${s.trashed||0}・${mb(s.trashedBytes||0)}`),
+  cell('st_deleted',`${s.deleted||0}・${mb(s.deletedBytes||0)}`),cell('st_restored',s.restored||0),cell('st_upscaled',s.upscaled||0))}
+function folderList(box,key){const list=cfg[key]||[];box.replaceChildren(...(list.length?list.map(p=>el('div',{className:'folder'},el('span',{textContent:p}),
+  el('button',{textContent:'✕',title:t('remove'),onclick:run(()=>saveSetting({[key]:list.filter(x=>x!==p)}))}))):[el('div',{className:'dim',textContent:t('noneYet')})]))}
+function paintSettings(){paintStats();segPaint($('#langs'),L);segPaint($('#thumbSeg'),cfg.thumb||'m');
+ $('#swRotation').classList.toggle('on',!!cfg.rotation);$('#swKeep').classList.toggle('on',!!cfg.keepResults);$('#swClean').classList.toggle('on',!!cfg.trashAutoClean);
+ folderList($('#excludeList'),'excludes');folderList($('#preferList'),'preferDirs');
+ $('#ruleOpts').replaceChildren(...RULES.map(r=>el('button',{className:'opt'+(cfg.keepRule===r?' on':''),onclick:run(async()=>{await saveSetting({keepRule:r});if(stateCache.groups)tell(t('ruleChanged'))})},
+  el('span',{className:'dot'}),el('div',null,el('div',{textContent:t('r_'+r)}),el('div',{className:'dim',textContent:t('r_'+r+'Hint')})))))}
+async function addFolder(key){const p=await pickFolder($('#path').value||stateCache.root||'');if(p)await saveSetting({[key]:[...(cfg[key]||[]),p]})}
+// ── 超解析度 ──
+function openUpscale(items){upItems=items.map(x=>({id:x.id,rel:x.rel,w:x.w,h:x.h}));upSel=new Set(upItems.map(x=>x.id));show('upscale')}
+function paintUpscale(){segPaint($('#upModel'),upOpt.model);segPaint($('#upScale'),upOpt.scale);segPaint($('#upDenoise'),upOpt.denoise);
+ $('#upModelHint').textContent=t('um_'+upOpt.model);$('#upDevice').textContent=stateCache.gpu?t('upGpu'):t('upCpu');
+ $('#upCount').textContent=t('upCount',{n:upSel.size,t:upItems.length});
+ $('#upList').replaceChildren(...upItems.map(x=>{const cb=el('input',{type:'checkbox',checked:upSel.has(x.id),onchange:e=>{e.target.checked?upSel.add(x.id):upSel.delete(x.id);paintUpscale()}});
+  return el('div',{className:'upitem'+(upSel.has(x.id)?' on':'')},el('img',{src:src('thumb',x.id),loading:'lazy'}),el('label',null,cb,`${x.w}×${x.h}`,el('div',{className:'dim',textContent:x.rel})))}));
+ paintJob()}
+function paintJob(){const j=stateCache.job;const running=!!(j&&j.running);$('#upStart').hidden=running;$('#upCancel').hidden=!running;
+ $('#upJob').hidden=!j;if(!j)return;$('#upMsg').textContent=running?t('upRunning',{d:j.done,t:j.total}):t('upDone',{ok:j.ok,f:j.failed});
+ $('#upProg').value=j.total?j.done/j.total*100:0;$('#upCur').textContent=j.current||'';
+ $('#upResults').replaceChildren(...j.results.map(r=>el('div',{className:'result',textContent:r.out?t('upOk',{name:r.rel,out:r.out}):'✕ '+r.rel+'：'+t('e_'+r.code,{detail:r.detail||''})})))}
+// ── 更新 ──
 function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='downloading';$('#upd').disabled=['checking','downloading'].includes(d.state);
  $('#inst').hidden=!['available','needPermission','error'].includes(d.state)||!d.canInstall;$('#inst').disabled=false;
  let m='';
@@ -829,31 +1430,54 @@ function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='down
  else if(d.state==='installing')m=t('u_installing');else if(d.state==='needPermission')m=t('u_needPermission');
  else if(d.state==='error')m=t('u_error',{m:t('ue_'+(d.code||'unknown'),{d:d.detail||''})});
  $('#updMsg').textContent=m}
-window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='resume'){checkPerm();run(poll)()}};
-window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#view').hidden){$('#view').hidden=true;return true}
- if(!$('#settings').hidden){showSettings(false);return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
+// ── 分享進來的圖片 ──
+async function handleShare(path){if(!path)return;show('home');const root=$('#path').value.trim()||stateCache.root||'/storage/emulated/0';
+ $('#path').value=root;sel.clear();page=0;$('#groups').replaceChildren();last=true;await api('/api/share',{path,root});await poll()}
+window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='resume'){checkPerm();run(poll)()}if(name==='share')run(handleShare)(d&&d.path)};
+window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#fp').hidden){closeFp(null);return true}
+ if(!$('#view').hidden){if(view&&view.slide){view.slide=false;paintView();return true}$('#view').hidden=true;return true}
+ if(current!=='home'){show('home');return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
 // ── 按鈕 ──
 $('#dlgYes').onclick=()=>closeDlg(true);$('#dlgNo').onclick=()=>closeDlg(false);
-$('#gear').onclick=()=>showSettings(true);$('#back').onclick=()=>showSettings(false);
+$('#fpYes').onclick=()=>closeFp(fpPath);$('#fpNo').onclick=()=>closeFp(null);
+$('#gear').onclick=()=>show('settings');$('#back').onclick=()=>show('home');
 for(const b of document.querySelectorAll('#langs button'))b.onclick=run(()=>setLang(b.dataset.lang));
+for(const b of document.querySelectorAll('#thSeg button'))b.onclick=run(()=>saveSetting({threshold:+b.dataset.v}));
+for(const b of document.querySelectorAll('#thumbSeg button'))b.onclick=run(()=>saveSetting({thumb:b.dataset.v}));
+$('#swRotation').onclick=run(()=>saveSetting({rotation:!cfg.rotation}));$('#swKeep').onclick=run(()=>saveSetting({keepResults:!cfg.keepResults}));
+$('#swClean').onclick=run(()=>saveSetting({trashAutoClean:!cfg.trashAutoClean}));
+$('#addExclude').onclick=run(()=>addFolder('excludes'));$('#addPrefer').onclick=run(()=>addFolder('preferDirs'));
+$('#statsReset').onclick=run(async()=>{if(await ask(t('askResetStats'),{ok:t('reset'),danger:true})){await api('/api/stats/reset',{});await poll()}});
+for(const b of document.querySelectorAll('#upModel button'))b.onclick=()=>{upOpt.model=b.dataset.v;paintUpscale()};
+for(const b of document.querySelectorAll('#upScale button'))b.onclick=()=>{upOpt.scale=+b.dataset.v;paintUpscale()};
+for(const b of document.querySelectorAll('#upDenoise button'))b.onclick=()=>{upOpt.denoise=b.dataset.v;paintUpscale()};
+$('#upAll').onclick=()=>{upSel=upSel.size===upItems.length?new Set():new Set(upItems.map(x=>x.id));paintUpscale()};
+$('#upStart').onclick=run(async()=>{if(!upSel.size)return tell(t('upNone'));await api('/api/upscale',{ids:[...upSel],...upOpt});jobWasRunning=true;await poll()});
+$('#upCancel').onclick=run(()=>api('/api/upscale/cancel',{}));
 $('#permBtn').onclick=()=>APP&&APP.requestStorage();
 $('#upd').onclick=()=>{if(APP)APP.checkUpdate();else{window.open(releases,'_blank');$('#updMsg').textContent=t('u_browser')}};
 $('#inst').onclick=()=>{$('#inst').disabled=true;APP.installUpdate()};
 $('#browse').onclick=run(()=>$('#dirs').hidden?browse($('#path').value):($('#dirs').hidden=true));
-$('#scan').onclick=run(async()=>{if(!$('#path').value.trim())return tell(t('needFolder'));await api('/api/scan',{path:$('#path').value.trim(),threshold:+$('#th').value});
+$('#scan').onclick=run(async()=>{if(!$('#path').value.trim())return tell(t('needFolder'));await api('/api/scan',{path:$('#path').value.trim(),threshold:cfg.threshold||10});
  sel.clear();page=0;$('#dirs').hidden=true;$('#groups').replaceChildren();$('#pager').hidden=true;last=true;await poll()});
 $('#cancel').onclick=run(()=>api('/api/cancel',{}));
 $('#suggest').onclick=run(async()=>{const d=await api('/api/suggested');for(const [id,s] of d.files)sel.set(id,s);paintSel();if(!d.files.length)tell(t('noSafe'))});
 $('#clear').onclick=()=>{sel.clear();paintSel()};
 $('#trash').onclick=run(async()=>{if(!await ask(t('askTrash',{n:sel.size}),{ok:t('toTrash'),danger:true}))return;const ids=[...sel.keys()];let r=await api('/api/trash',{ids});
  if(r.needConfirm){if(!await ask(t('askWhole',{n:r.needConfirm}),{ok:t('stillMove'),danger:true}))return;r=await api('/api/trash',{ids,force:true})}
- scanMedia(r);sel.clear();await refresh();if(r.failed.length)tell(t('failedN',{n:r.failed.length})+'\n'+r.failed.slice(0,8).map(f=>f.rel+'：'+(f.code?t('e_'+f.code):f.error)).join('\n'))});
-$('#restore').onclick=run(async()=>{const r=await api('/api/restore',{});scanMedia(r);await poll();tell(t('restored',{n:r.restored})+(r.skipped?'\n'+t('restSkip',{n:r.skipped}):'')+'\n'+t('rescan'))});
-$('#empty').onclick=run(async()=>{if(!await ask(t('askEmpty'),{ok:t('empty'),danger:true}))return;scanMedia(await api('/api/empty',{confirm:true}));await poll()});
+ scanMedia(r.changed);sel.clear();await refresh();
+ if(r.failed.length)await tell(t('failedN',{n:r.failed.length})+'\n'+r.failed.slice(0,8).map(f=>f.rel+'：'+(f.code?t('e_'+f.code):f.error)).join('\n'));
+ if(stateCache.canUpscale&&r.lowRes&&r.lowRes.length){const x=r.lowRes[0];
+  if(await ask(t('lowResAsk',{n:r.lowRes.length,ex:`${x.w}×${x.h}`}),{ok:t('goUpscale'),cancel:t('later')}))openUpscale(r.lowRes)}});
+$('#restore').onclick=run(async()=>{const r=await api('/api/restore',{});scanMedia(r.changed);await poll();tell(t('restored',{n:r.restored})+(r.skipped?'\n'+t('restSkip',{n:r.skipped}):'')+'\n'+t('rescan'))});
+$('#empty').onclick=run(async()=>{if(!await ask(t('askEmpty'),{ok:t('empty'),danger:true}))return;scanMedia((await api('/api/empty',{confirm:true})).changed);await poll()});
 $('#prev').onclick=run(async()=>{page--;await loadGroups();scrollTo(0,0)});$('#next').onclick=run(async()=>{page++;await loadGroups();scrollTo(0,0)});
-$('#vclose').onclick=()=>$('#view').hidden=true;$('#vcmp').onclick=()=>{view.alt=!view.alt;paintView()};
-$('#vsel').onclick=()=>{toggle(view.alt?files.get(view.f.ref_id):view.f);paintView()};
-L=detectLang();applyLang();if(checkPerm()&&!APP)run(loadChips)();run(poll)();
+$('#vclose').onclick=()=>{$('#view').hidden=true};$('#vcmp').onclick=()=>{view.alt=!view.alt;paintView()};
+$('#vslide').onclick=()=>{view.slide=!view.slide;view.alt=false;view.x=50;paintView()};
+$('#vsel').onclick=()=>{const ref=files.get(view.f.partner);toggle(view.alt&&ref?ref:view.f);paintView()};
+$('#vup').onclick=()=>{const ref=files.get(view.f.partner),f=view.alt&&ref?ref:view.f;$('#view').hidden=true;openUpscale([f])};
+L=detectLang();applyLang();if(checkPerm()&&!APP)run(loadChips)();
+run(async()=>{await poll();if(APP&&APP.takeShare){const p=APP.takeShare();if(p)await handleShare(p)}})();
 </script></body></html>"""
 
 
@@ -904,7 +1528,19 @@ def make_handler(app, token):
                     if p == "/api/ignore":
                         return self.send(200, app.ignore_group(body["gid"]))
                     if p == "/api/lang":
-                        return self.send(200, app.set_lang(body.get("lang")))
+                        return self.send(200, app.set_settings({"lang": body.get("lang")}))
+                    if p == "/api/settings":
+                        return self.send(200, app.set_settings(body))
+                    if p == "/api/stats/reset":
+                        return self.send(200, app.reset_stats())
+                    if p == "/api/upscale":
+                        return self.send(200, app.start_upscale(body["ids"], body.get("model"),
+                                                                body.get("scale"), body.get("denoise")))
+                    if p == "/api/upscale/cancel":
+                        app.job_cancel.set()
+                        return self.send(200, {})
+                    if p == "/api/share":
+                        return self.send(200, app.find_similar(body["path"], body["root"]))
                     if p == "/api/restore":
                         return self.send(200, app.restore())
                     if p == "/api/empty" and body.get("confirm") is True:

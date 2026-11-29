@@ -6,3 +6,6 @@ local.properties
 *.keystore
 __pycache__/
 .idea/
+app/src/main/cpp/ncnn-android-vulkan/
+app/src/main/assets/models/
+.cache/

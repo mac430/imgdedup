@@ -65,8 +65,9 @@ def main():
         check(groups)
         # 模擬 Android 版較舊的 numpy（沒有 bitwise_count）
         saved = m.popcount
-        table = np.array([bin(i).count("1") for i in range(256)], dtype=np.int16)
-        m.popcount = lambda x: table[x.view(np.uint8).reshape(-1, 8)].sum(axis=1)
+        x = np.array([0, 1, 2**64 - 1, 0x0F0F], dtype=np.uint64)
+        assert m.popcount_swar(x).tolist() == [0, 1, 64, 8]
+        m.popcount = m.popcount_swar
         try:
             check(run(root, os.path.join(tmp, "b.db"))[2])
         finally:

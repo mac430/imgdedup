@@ -10,6 +10,8 @@ val keystorePath: String? = System.getenv("SIGNING_KEYSTORE_PATH")
 android {
     namespace = "io.github.mac430.imgdedup"
     compileSdk = 35
+    // ncnn 預編譯檔用很新的 NDK 編譯，CI 會安裝最新 NDK 並透過 NDK_VERSION 指定
+    System.getenv("NDK_VERSION")?.let { ndkVersion = it }
 
     defaultConfig {
         applicationId = "io.github.mac430.imgdedup"
@@ -18,6 +20,17 @@ android {
         versionCode = buildNumber
         versionName = "1.0.$buildNumber"
         ndk { abiFilters += listOf("arm64-v8a") }
+        externalNativeBuild {
+            cmake { arguments += listOf("-DANDROID_STL=c++_static") }
+        }
+    }
+
+    // 超解析度原生程式（ncnn）；ncnn 預編譯檔與模型由 GitHub Actions 下載
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {
