@@ -1,0 +1,250 @@
+package io.github.mac430.imgdedup;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+
+import com.chaquo.python.Python;
+import com.chaquo.python.android.AndroidPlatform;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+
+/** App 外殼：在背景啟動 Python 網頁伺服器，用 WebView 顯示介面。 */
+public class MainActivity extends ComponentActivity {
+    private static final Object START_LOCK = new Object();
+    private static volatile String serverUrl;      // 同一個程序內只啟動一次伺服器
+
+    private WebView web;
+    private Updater updater;
+    private boolean askedNotification;
+
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        boolean night = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        int bg = night ? Color.rgb(15, 15, 18) : Color.rgb(243, 244, 247);
+
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+
+        web = new WebView(this);
+        web.setBackgroundColor(bg);
+        setContentView(web);
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), web);
+        bars.setAppearanceLightStatusBars(!night);
+        bars.setAppearanceLightNavigationBars(!night);
+        ViewCompat.setOnApplyWindowInsetsListener(web, (v, insets) -> {
+            Insets i = insets.getInsets(WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
+            v.setPadding(i.left, i.top, i.right, i.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        web.setWebChromeClient(new WebChromeClient());
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                if ("127.0.0.1".equals(u.getHost())) return false;
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, u));
+                } catch (ActivityNotFoundException ignored) {
+                }
+                return true;
+            }
+        });
+        updater = new Updater(this, this::emit);
+        web.addJavascriptInterface(new Bridge(), "ImgdedupApp");
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                web.evaluateJavascript("window.appBack?appBack():false", v -> {
+                    if (!"true".equals(v)) moveTaskToBack(true);
+                });
+            }
+        });
+
+        if (serverUrl != null) {
+            web.loadUrl(serverUrl);
+        } else {
+            showMessage(night, "正在啟動…", "第一次開啟需要幾秒鐘");
+            new Thread(() -> startServer(night), "imgdedup-start").start();
+        }
+    }
+
+    private void startServer(boolean night) {
+        try {
+            synchronized (START_LOCK) {
+                if (serverUrl == null) {
+                    if (!Python.isStarted()) Python.start(new AndroidPlatform(getApplicationContext()));
+                    String db = new File(getFilesDir(), "imgdedup.db").getPath();
+                    serverUrl = Python.getInstance().getModule("imgdedup")
+                            .callAttr("android_start", db, Updater.versionName(this)).toString();
+                }
+            }
+            runOnUiThread(() -> web.loadUrl(serverUrl));
+        } catch (Throwable t) {
+            runOnUiThread(() -> showMessage(night, "啟動失敗", String.valueOf(t)));
+        }
+    }
+
+    private void showMessage(boolean night, String title, String detail) {
+        String html = "<html><body style='margin:0;display:flex;align-items:center;justify-content:center;"
+                + "height:100vh;font-family:sans-serif;background:" + (night ? "#0f0f12;color:#eee" : "#f3f4f7;color:#1c1c1e")
+                + "'><div style='text-align:center;padding:24px'><h2>" + TextUtils.htmlEncode(title)
+                + "</h2><p style='opacity:.7;word-break:break-all'>" + TextUtils.htmlEncode(detail)
+                + "</p></div></body></html>";
+        web.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+    }
+
+    /** 把事件送進網頁：window.appEvent(name, data) */
+    void emit(String name, String json) {
+        runOnUiThread(() -> {
+            if (web != null) web.evaluateJavascript("window.appEvent&&window.appEvent("
+                    + JSONObject.quote(name) + "," + (json == null ? "{}" : json) + ")", null);
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        emit("resume", null);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        emit("resume", null);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (web != null) {
+            web.destroy();
+            web = null;
+        }
+        super.onDestroy();
+    }
+
+    boolean hasStorage() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    void requestStorage() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (ActivityNotFoundException e) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+        } else {
+            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+        }
+    }
+
+    void setBusy(boolean busy) {
+        Intent svc = new Intent(this, ScanService.class);
+        if (busy) {
+            if (Build.VERSION.SDK_INT >= 33 && !askedNotification
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                askedNotification = true;
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
+            }
+            try {
+                ContextCompat.startForegroundService(this, svc);
+            } catch (RuntimeException ignored) {
+                // 系統不允許時仍可在前景繼續掃描
+            }
+        } else {
+            stopService(svc);
+        }
+    }
+
+    /** 給網頁呼叫的介面（window.ImgdedupApp） */
+    private class Bridge {
+        @JavascriptInterface
+        public String version() {
+            return Updater.versionName(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public boolean hasStorage() {
+            return MainActivity.this.hasStorage();
+        }
+
+        @JavascriptInterface
+        public void requestStorage() {
+            runOnUiThread(MainActivity.this::requestStorage);
+        }
+
+        @JavascriptInterface
+        public void setBusy(boolean busy) {
+            runOnUiThread(() -> MainActivity.this.setBusy(busy));
+        }
+
+        @JavascriptInterface
+        public void checkUpdate() {
+            updater.check();
+        }
+
+        @JavascriptInterface
+        public void installUpdate() {
+            updater.downloadAndInstall();
+        }
+
+        /** 檔案搬移後通知系統相簿更新 */
+        @JavascriptInterface
+        public void mediaScan(String json) {
+            try {
+                JSONArray a = new JSONArray(json);
+                String[] paths = new String[a.length()];
+                for (int i = 0; i < paths.length; i++) paths[i] = a.getString(i);
+                MediaScannerConnection.scanFile(getApplicationContext(), paths, null, null);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+}
