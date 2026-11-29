@@ -46,6 +46,13 @@ VERSION = __version__          # App 版會換成 APK 的版本號碼
 RELEASES_URL = "https://github.com/mac430/imgdedup/releases/latest"
 
 Image.MAX_IMAGE_PIXELS = 200_000_000
+
+
+class UserError(Exception):
+    """給使用者看的錯誤：只帶代碼與參數，文字由網頁依語言翻譯"""
+    def __init__(self, code, **args):
+        super().__init__(code)
+        self.code, self.args_ = code, args
 LANCZOS = getattr(Image, "Resampling", Image).LANCZOS
 
 EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif"}
@@ -159,6 +166,7 @@ def open_db(path):
     db.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, size INT, mtime INT,"
                " ver INT, sha TEXT, phash TEXT, w INT, h INT, flat INT, animated INT, alpha INT)")
     db.execute("CREATE TABLE IF NOT EXISTS ignored(a TEXT, b TEXT, PRIMARY KEY(a, b))")
+    db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     return db
 
 
@@ -188,7 +196,7 @@ def walk_images(root):
 
 def collect(root, db_path, progress, cancel, workers):
     db = open_db(db_path)
-    progress("列出檔案", 0, 0)
+    progress("list", 0, 0)
     found = list(walk_images(root))
     files, errors, todo = [], [], []
     cols = ("sha", "phash", "w", "h", "flat", "animated", "alpha")
@@ -197,7 +205,7 @@ def collect(root, db_path, progress, cancel, workers):
             p.encode("utf-8")
         except UnicodeEncodeError:
             errors.append({"rel": os.path.relpath(p, root).encode("utf-8", "replace").decode(),
-                           "error": "檔名編碼異常，請先重新命名"})
+                           "error": "", "code": "badName"})
             continue
         base = {"path": p, "rel": os.path.relpath(p, root), "size": st.st_size, "mtime": st.st_mtime_ns}
         row = db.execute("SELECT sha,phash,w,h,flat,animated,alpha FROM files WHERE path=? AND size=?"
@@ -217,7 +225,7 @@ def collect(root, db_path, progress, cancel, workers):
 
     total = len(found)
     done = len(files)
-    progress("分析圖片", done, total)
+    progress("analyze", done, total)
     with ThreadPoolExecutor(workers) as pool:
         for base, info, err in pool.map(work, todo):
             done += 1
@@ -230,7 +238,7 @@ def collect(root, db_path, progress, cancel, workers):
                     db.commit()
             elif err:
                 errors.append({"rel": base["rel"], "error": err})
-            progress("分析圖片", done, total)
+            progress("analyze", done, total)
     db.commit()
     db.close()
     return files, errors
@@ -293,7 +301,7 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
             if cancel is not None and cancel.is_set():
                 break
             if progress and (i % 50 == 0 or i == len(elig) - 1):
-                progress("比對相似圖片", i + 1, len(elig))
+                progress("compare", i + 1, len(elig))
             if not free[i]:
                 continue
             free[i] = False
@@ -344,8 +352,24 @@ class App:
         self.root, self.threshold = None, 10
         self.scanning, self.phase, self.done, self.total = False, "", 0, 0
         self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
+        self.message_args = {}
         self._ids = itertools.count(1)
         open_db(db_path).close()
+
+    def get_lang(self):
+        db = open_db(self.db_path)
+        row = db.execute("SELECT v FROM settings WHERE k='lang'").fetchone()
+        db.close()
+        return row[0] if row else None
+
+    def set_lang(self, lang):
+        if lang not in ("zh-Hant", "zh-Hans", "en"):
+            raise UserError("generic", detail=str(lang))
+        db = open_db(self.db_path)
+        db.execute("INSERT OR REPLACE INTO settings VALUES('lang', ?)", (lang,))
+        db.commit()
+        db.close()
+        return {}
 
     def ignored(self):
         db = open_db(self.db_path)
@@ -366,12 +390,12 @@ class App:
     def start_scan(self, root, threshold):
         root = os.path.realpath(os.path.expanduser(root))
         if not os.path.isdir(root):
-            raise ValueError("找不到這個資料夾")
+            raise UserError("noFolder")
         if TRASH in root.split(os.sep):
-            raise ValueError("不能掃描回收區")
+            raise UserError("isTrash")
         with self.lock:
             if self.scanning:
-                raise ValueError("正在掃描中")
+                raise UserError("busy")
             self.scanning, self.root, self.threshold = True, root, max(0, min(int(threshold), 20))
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
             self.cancel.clear()
@@ -388,13 +412,13 @@ class App:
             with self.lock:
                 self.errors = errors
                 if self.cancel.is_set():
-                    self.message = "已取消（分析過的圖片有記錄，下次會更快）"
+                    self.message, self.message_args = "cancelled", {}
                 else:
                     for g in groups:
                         self.add_group(g)
-                    self.message = f"掃描完成：共 {len(files)} 張圖片"
+                    self.message, self.message_args = "done", {"files": len(files)}
         except Exception as e:
-            self.message = f"掃描失敗：{type(e).__name__}: {e}"
+            self.message, self.message_args = "failed", {"error": f"{type(e).__name__}: {e}"}
         finally:
             self.scanning = False
 
@@ -403,6 +427,7 @@ class App:
             sug = [f for g in self.groups.values() for f in g if f["kind"] in ("exact", "same")]
             return {"version": VERSION, "releases": RELEASES_URL, "root": self.root, "scanning": self.scanning, "phase": self.phase,
                     "done": self.done, "total": self.total, "message": self.message,
+                    "messageArgs": self.message_args, "lang": self.get_lang(),
                     "groups": len(self.groups), "suggested": len(sug),
                     "suggestedBytes": sum(f["size"] for f in sug),
                     "errors": self.errors[:30], "errorCount": len(self.errors),
@@ -412,7 +437,7 @@ class App:
     def trash_dir(self):
         d = os.path.join(self.root, TRASH)
         if os.path.islink(d):
-            raise ValueError("回收區是捷徑，為安全起見停止操作")
+            raise UserError("trashLink")
         return d
 
     def read_manifest(self):
@@ -429,7 +454,7 @@ class App:
     def move_to_trash(self, ids, force):
         with self.lock:
             if self.scanning:
-                raise ValueError("掃描中，請稍候")
+                raise UserError("busy")
             ids = {int(i) for i in ids if int(i) in self.by_id}
             wiped = [g for g in self.groups.values() if all(f["id"] in ids for f in g)]
             if wiped and not force:
@@ -446,7 +471,7 @@ class App:
                     try:
                         st = os.stat(f["path"])
                         if (st.st_size, st.st_mtime_ns) != (f["size"], f["mtime"]):
-                            raise OSError("掃描後檔案已被修改，請重新掃描")
+                            raise UserError("modified")
                         dest_rel = os.path.join(batch, f["rel"])
                         dest = os.path.join(trash, dest_rel)
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -456,6 +481,8 @@ class App:
                         os.rename(f["path"], dest)
                         moved.add(i)
                         changed += [f["path"], dest]
+                    except UserError as e:
+                        failed.append({"rel": f["rel"], "error": "", "code": e.code})
                     except OSError as e:
                         failed.append({"rel": f["rel"], "error": str(e)})
             self._drop(moved)
@@ -498,7 +525,7 @@ class App:
     def restore(self):
         with self.lock:
             if self.scanning or not self.root:
-                raise ValueError("請先選擇資料夾並等掃描完成")
+                raise UserError("notReady")
             trash, left, count, changed = self.trash_dir(), [], 0, []
             root = os.path.realpath(self.root)
             for item in self.read_manifest():
@@ -522,7 +549,7 @@ class App:
     def empty_trash(self):
         with self.lock:
             if self.scanning or not self.root:
-                raise ValueError("請先選擇資料夾並等掃描完成")
+                raise UserError("notReady")
             d = self.trash_dir()
             changed = [os.path.join(b, n) for b, _, names in os.walk(d) for n in names]
             if os.path.isdir(d):
@@ -551,12 +578,12 @@ def shortcuts():
     """常用資料夾捷徑（只列出存在的）"""
     phone = "/storage/emulated/0"
     if os.access(phone, os.R_OK):
-        items = [("圖片", "Pictures"), ("相機", "DCIM"), ("下載", "Download"),
-                 ("截圖", "Pictures/Screenshots"), ("截圖", "DCIM/Screenshots"), ("全部檔案", "")]
+        items = [("pictures", "Pictures"), ("camera", "DCIM"), ("download", "Download"),
+                 ("screenshots", "Pictures/Screenshots"), ("screenshots", "DCIM/Screenshots"), ("all", "")]
         base = phone
     else:
         base = os.path.expanduser("~")
-        items = [("圖片", "Pictures"), ("下載", "Downloads"), ("桌面", "Desktop"), ("家目錄", "")]
+        items = [("pictures", "Pictures"), ("download", "Downloads"), ("desktop", "Desktop"), ("home", "")]
     out, seen = [], set()
     for name, rel in items:
         path = os.path.join(base, rel) if rel else base
@@ -569,11 +596,11 @@ def shortcuts():
 # ───────────────────────── 網頁介面 ─────────────────────────
 
 PAGE = r"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>重複圖片清理</title><style>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>imgdedup</title><style>
 :root{--bg:#f3f4f7;--card:#fff;--fg:#1c1c1e;--dim:#6b6b72;--line:#e2e2e8;--acc:#2563eb;--bad:#dc2626;--chip:#e8eefc;--shade:#0006}
 @media(prefers-color-scheme:dark){:root{--bg:#0f0f12;--card:#1b1b21;--fg:#ececf0;--dim:#9a9aa3;--line:#2e2e36;--acc:#60a5fa;--bad:#f87171;--chip:#1e2a40;--shade:#000a}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Noto Sans TC",sans-serif}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Noto Sans TC","Noto Sans SC",sans-serif}
 button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px}
 button{cursor:pointer;touch-action:manipulation}button:disabled{opacity:.45}
 .primary{background:var(--acc);border-color:var(--acc);color:#fff}.danger{background:var(--bad);border-color:var(--bad);color:#fff}
@@ -604,131 +631,216 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 #dlgMsg{white-space:pre-line;margin-bottom:16px;max-height:60vh;overflow:auto}
 #view{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;z-index:8}
 #view img{flex:1;min-height:0;object-fit:contain;width:100%}#view .row{padding:10px;justify-content:center}
-#view button{background:#262629;color:#fff;border-color:#3a3a3f}#vinfo{font-size:13px;text-align:center}
-.kv{display:flex;justify-content:space-between;align-items:center;padding:6px 0}
+#view button{background:#262629;color:#fff;border-color:#3a3a3f}#vinfo{font-size:13px;text-align:center;white-space:pre-line}
+.kv{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 0}
+.kv+.kv{border-top:1px solid var(--line);padding-top:12px;margin-top:6px}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button{border:0;border-radius:0;padding:6px 12px;font-size:14px}.seg button+button{border-left:1px solid var(--line)}
+.seg button.on{background:var(--acc);color:#fff}
 .empty{text-align:center;color:var(--dim);padding:28px 8px}
 [hidden]{display:none!important}
 </style></head><body>
-<header><button class="icon" id="back" hidden aria-label="返回">←</button><h1 id="title">重複圖片清理</h1>
-<button class="icon" id="gear" aria-label="設定">⚙︎</button></header>
+<header><button class="icon" id="back" hidden>←</button><h1 id="title"></h1><button class="icon" id="gear">⚙︎</button></header>
 <main>
 <section id="home">
-<div class="card" id="perm" hidden><b>需要檔案存取權限</b>
-<p class="dim" style="margin:6px 0 12px">為了讀取手機裡的圖片並把重複的移到回收區，請在系統設定中允許「所有檔案存取權」。</p>
-<button class="primary" id="permBtn">前往授權</button></div>
-<div class="card" id="pick"><div class="label">要掃描的資料夾</div>
-<div class="row"><input id="path" placeholder="選擇或輸入資料夾路徑" autocomplete="off"><button id="browse">瀏覽</button></div>
+<div class="card" id="perm" hidden><b data-t="permTitle"></b>
+<p class="dim" style="margin:6px 0 12px" data-t="permText"></p>
+<button class="primary" id="permBtn" data-t="permBtn"></button></div>
+<div class="card" id="pick"><div class="label" data-t="folder"></div>
+<div class="row"><input id="path" autocomplete="off"><button id="browse" data-t="browse"></button></div>
 <div class="chips" id="chips"></div><div id="dirs" hidden></div>
-<div class="row" style="margin-top:12px"><label class="row" style="gap:6px">相似範圍 <select id="th"><option value="6">嚴格</option><option value="10" selected>標準</option><option value="14">寬鬆</option></select></label>
-<span style="flex:1"></span><button id="cancel" hidden>取消</button><button id="scan" class="primary">開始掃描</button></div></div>
-<div class="card" id="status" hidden><div id="msg"></div><progress id="prog" hidden></progress>
-<div class="legend" id="legend" hidden><span><span class="tag keep">建議保留</span> 畫質最好的一張</span><span><span class="tag exact">完全相同</span><span class="tag same">同圖低畫質</span> 可放心刪</span><span><span class="tag variant">差分</span><span class="tag similar">相似</span> 請自己確認</span></div>
+<div class="row" style="margin-top:12px"><label class="row" style="gap:6px"><span data-t="range"></span> <select id="th"><option value="6" data-t="strict"></option><option value="10" selected data-t="normal"></option><option value="14" data-t="loose"></option></select></label>
+<span style="flex:1"></span><button id="cancel" hidden data-t="cancel"></button><button id="scan" class="primary" data-t="scan"></button></div></div>
+<div class="card" id="status" hidden><div id="msg" style="white-space:pre-line"></div><progress id="prog" hidden></progress>
+<div class="legend" id="legend" hidden><span><span class="tag keep" data-t="k_keep"></span> <span data-t="lg_keep"></span></span><span><span class="tag exact" data-t="k_exact"></span><span class="tag same" data-t="k_same"></span> <span data-t="lg_safe"></span></span><span><span class="tag variant" data-t="k_variantShort"></span><span class="tag similar" data-t="k_similar"></span> <span data-t="lg_check"></span></span></div>
 <details id="errs" hidden style="margin-top:6px"><summary class="dim"></summary><div class="dim"></div></details>
-<div class="row" id="trashRow" hidden style="margin-top:10px"><span id="trashN" style="flex:1"></span><button id="restore">全部還原</button><button id="empty" class="danger">永久刪除</button></div></div>
+<div class="row" id="trashRow" hidden style="margin-top:10px"><span id="trashN" style="flex:1"></span><button id="restore" data-t="restore"></button><button id="empty" class="danger" data-t="empty"></button></div></div>
 <div id="groups"></div>
-<div class="row" id="pager" hidden style="justify-content:center"><button id="prev">上一頁</button><span id="pageN" class="dim"></span><button id="next">下一頁</button></div>
+<div class="row" id="pager" hidden style="justify-content:center"><button id="prev" data-t="prev"></button><span id="pageN" class="dim"></span><button id="next" data-t="next"></button></div>
 </section>
 <section id="settings" hidden>
-<div class="card"><div class="kv"><span>版本號碼</span><b id="ver">—</b></div>
-<div class="row" style="margin-top:12px"><button id="upd" class="primary">檢查更新</button><button id="inst" class="primary" hidden>下載並安裝</button></div>
+<div class="card">
+<div class="kv"><span data-t="language"></span><div class="seg" id="langs"><button data-lang="zh-Hant">繁體中文</button><button data-lang="zh-Hans">简体中文</button><button data-lang="en">English</button></div></div>
+<div class="kv"><span data-t="version"></span><b id="ver">—</b></div>
+<div class="row" style="margin-top:8px"><button id="upd" class="primary" data-t="checkUpdate"></button><button id="inst" class="primary" hidden data-t="install"></button></div>
 <div class="dim" id="updMsg" style="margin-top:8px;white-space:pre-line"></div><progress id="updProg" hidden max="100" value="0" style="margin-top:8px"></progress></div>
 </section>
 </main>
-<div id="bar" hidden><div class="row"><button id="suggest">勾選建議項</button><button id="clear">清除</button><span class="grow"></span>
-<button id="trash" class="danger" disabled>移到回收區</button></div><div class="dim" id="sel" style="max-width:1100px;margin:4px auto 0"></div></div>
-<div id="view" hidden><div class="row" id="vinfo"></div><img id="vimg" alt=""><div class="row"><button id="vcmp">切換對照圖</button><button id="vsel">勾選 / 取消</button><button id="vclose">關閉</button></div></div>
-<div id="dlg" class="overlay" hidden><div class="box"><div id="dlgMsg"></div><div class="row end"><button id="dlgNo">取消</button><button id="dlgYes" class="primary">確定</button></div></div></div>
+<div id="bar" hidden><div class="row"><button id="suggest" data-t="suggest"></button><button id="clear" data-t="clear"></button><span class="grow"></span>
+<button id="trash" class="danger" disabled data-t="toTrash"></button></div><div class="dim" id="sel" style="max-width:1100px;margin:4px auto 0"></div></div>
+<div id="view" hidden><div class="row" id="vinfo"></div><img id="vimg" alt=""><div class="row"><button id="vcmp" data-t="vcmp"></button><button id="vsel" data-t="vsel"></button><button id="vclose" data-t="close"></button></div></div>
+<div id="dlg" class="overlay" hidden><div class="box"><div id="dlgMsg"></div><div class="row end"><button id="dlgNo"></button><button id="dlgYes" class="primary"></button></div></div></div>
 <script>
+const I18N={
+'zh-Hant':{appName:'重複圖片清理',settings:'設定',permTitle:'需要檔案存取權限',permText:'為了讀取手機裡的圖片並把重複的移到回收區，請在系統設定中允許「所有檔案存取權」。',permBtn:'前往授權',
+ folder:'要掃描的資料夾',pathPh:'選擇或輸入資料夾路徑',browse:'瀏覽',range:'相似範圍',strict:'嚴格',normal:'標準',loose:'寬鬆',cancel:'取消',scan:'開始掃描',ok:'確定',
+ k_keep:'建議保留',k_exact:'完全相同',k_same:'同圖低畫質',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整體相似',lg_keep:'畫質最好的一張',lg_safe:'可放心刪',lg_check:'請自己確認',
+ restore:'全部還原',empty:'永久刪除',prev:'上一頁',next:'下一頁',language:'語言',version:'版本號碼',checkUpdate:'檢查更新',install:'下載並安裝',
+ suggest:'勾選建議項',clear:'清除',toTrash:'移到回收區',vcmp:'切換對照圖',vsel:'勾選 / 取消',close:'關閉',
+ sc_pictures:'圖片',sc_camera:'相機',sc_download:'下載',sc_screenshots:'截圖',sc_all:'全部檔案',sc_desktop:'桌面',sc_home:'家目錄',
+ up:'⬆ 上一層',noSub:'這裡沒有子資料夾',selNone:'尚未勾選',selN:'已勾選 {n} 個，共 {size}',compare:'【對照圖】',checked:'✔ 已勾選',refN:'對照 {n}・',
+ noDup:'🎉 沒有找到重複或相似的圖片',groupN:'第 {n} 組・{c} 張',notDup:'這組不是重複',
+ ph_list:'列出檔案',ph_analyze:'分析圖片',ph_compare:'比對相似圖片',
+ m_done:'掃描完成：共 {files} 張圖片，找到 {groups} 組',m_cancelled:'已取消（分析過的圖片有記錄，下次會更快）',m_failed:'掃描失敗：{error}',safe:'可放心清理：{n} 個，{size}',
+ errsN:'{n} 個檔案讀不了（已略過）',trashN:'回收區：{n} 個檔案',
+ needFolder:'請先選擇要掃描的資料夾',noSafe:'沒有可放心刪除的項目，差分和相似圖請自己判斷',
+ askTrash:'把 {n} 個檔案移到回收區？\n之後可以全部還原。',askWhole:'注意：有 {n} 組「整組都被勾選」，移走後那幾組一張都不留。\n確定嗎？',stillMove:'仍要移走',
+ failedN:'{n} 個檔案沒有移動：',restored:'已還原 {n} 個檔案。',restSkip:'{n} 個因原位置有同名檔而留在回收區。',rescan:'請重新掃描以更新清單。',
+ askEmpty:'永久刪除回收區內所有檔案？\n這個動作無法復原！',
+ u_checking:'正在檢查…',u_latest:'目前已是最新版本（{v}）',u_available:'有新版本 {v}（目前 {c}）',u_downloading:'下載中… {p}%',u_installing:'下載完成，請在系統視窗中按「安裝」',
+ u_needPermission:'請允許本 App「安裝未知應用程式」，回來後再按一次「下載並安裝」',u_error:'更新失敗：{m}',u_browser:'已在新分頁開啟下載頁面',
+ ue_network:'無法連線，請檢查網路',ue_timeout:'連線逾時，請稍後再試',ue_noRelease:'目前還沒有發布任何版本',ue_http:'伺服器回應錯誤（{d}）',ue_notThisApp:'下載的檔案不是這個 App 的安裝檔',
+ ue_notNewer:'下載的版本沒有比較新',ue_redirect:'下載網址異常',ue_storage:'無法寫入暫存檔',ue_unknown:'發生未知錯誤（{d}）',
+ e_noFolder:'找不到這個資料夾',e_isTrash:'不能掃描回收區',e_busy:'正在掃描中，請稍候',e_trashLink:'回收區是捷徑，為安全起見停止操作',e_modified:'掃描後檔案已被修改，請重新掃描',
+ e_notReady:'請先選擇資料夾並等掃描完成',e_badUrl:'網址不正確，請重新開啟 App',e_notFound:'找不到項目，請重新掃描',e_badName:'檔名編碼異常，請先重新命名',e_generic:'發生錯誤：{detail}',e_net:'無法連線到程式核心，請重新開啟 App'},
+'zh-Hans':{appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
+ folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
+ k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',lg_keep:'画质最好的一张',lg_safe:'可放心删',lg_check:'请自己确认',
+ restore:'全部还原',empty:'永久删除',prev:'上一页',next:'下一页',language:'语言',version:'版本号',checkUpdate:'检查更新',install:'下载并安装',
+ suggest:'勾选建议项',clear:'清除',toTrash:'移到回收区',vcmp:'切换对照图',vsel:'勾选 / 取消',close:'关闭',
+ sc_pictures:'图片',sc_camera:'相机',sc_download:'下载',sc_screenshots:'截图',sc_all:'全部文件',sc_desktop:'桌面',sc_home:'主目录',
+ up:'⬆ 上一级',noSub:'这里没有子文件夹',selNone:'尚未勾选',selN:'已勾选 {n} 个，共 {size}',compare:'【对照图】',checked:'✔ 已勾选',refN:'对照 {n}・',
+ noDup:'🎉 没有找到重复或相似的图片',groupN:'第 {n} 组・{c} 张',notDup:'这组不是重复',
+ ph_list:'列出文件',ph_analyze:'分析图片',ph_compare:'比对相似图片',
+ m_done:'扫描完成：共 {files} 张图片，找到 {groups} 组',m_cancelled:'已取消（分析过的图片有记录，下次会更快）',m_failed:'扫描失败：{error}',safe:'可放心清理：{n} 个，{size}',
+ errsN:'{n} 个文件无法读取（已跳过）',trashN:'回收区：{n} 个文件',
+ needFolder:'请先选择要扫描的文件夹',noSafe:'没有可放心删除的项目，差分和相似图请自己判断',
+ askTrash:'把 {n} 个文件移到回收区？\n之后可以全部还原。',askWhole:'注意：有 {n} 组“整组都被勾选”，移走后那几组一张都不留。\n确定吗？',stillMove:'仍要移走',
+ failedN:'{n} 个文件没有移动：',restored:'已还原 {n} 个文件。',restSkip:'{n} 个因原位置有同名文件而留在回收区。',rescan:'请重新扫描以更新列表。',
+ askEmpty:'永久删除回收区内所有文件？\n此操作无法撤销！',
+ u_checking:'正在检查…',u_latest:'当前已是最新版本（{v}）',u_available:'有新版本 {v}（当前 {c}）',u_downloading:'下载中… {p}%',u_installing:'下载完成，请在系统窗口中点击“安装”',
+ u_needPermission:'请允许本 App“安装未知应用”，返回后再点一次“下载并安装”',u_error:'更新失败：{m}',u_browser:'已在新标签页打开下载页面',
+ ue_network:'无法连接，请检查网络',ue_timeout:'连接超时，请稍后再试',ue_noRelease:'目前还没有发布任何版本',ue_http:'服务器返回错误（{d}）',ue_notThisApp:'下载的文件不是本 App 的安装包',
+ ue_notNewer:'下载的版本并不更新',ue_redirect:'下载地址异常',ue_storage:'无法写入临时文件',ue_unknown:'发生未知错误（{d}）',
+ e_noFolder:'找不到这个文件夹',e_isTrash:'不能扫描回收区',e_busy:'正在扫描中，请稍候',e_trashLink:'回收区是快捷方式，为安全起见停止操作',e_modified:'扫描后文件已被修改，请重新扫描',
+ e_notReady:'请先选择文件夹并等扫描完成',e_badUrl:'网址不正确，请重新打开 App',e_notFound:'找不到项目，请重新扫描',e_badName:'文件名编码异常，请先重命名',e_generic:'发生错误：{detail}',e_net:'无法连接到程序核心，请重新打开 App'},
+'en':{appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
+ folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
+ k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',lg_keep:'best quality',lg_safe:'safe to delete',lg_check:'check yourself',
+ restore:'Restore all',empty:'Delete forever',prev:'Previous',next:'Next',language:'Language',version:'Version',checkUpdate:'Check for updates',install:'Download & install',
+ suggest:'Select suggested',clear:'Clear',toTrash:'Move to trash',vcmp:'Show reference',vsel:'Select / unselect',close:'Close',
+ sc_pictures:'Pictures',sc_camera:'Camera',sc_download:'Downloads',sc_screenshots:'Screenshots',sc_all:'All files',sc_desktop:'Desktop',sc_home:'Home',
+ up:'⬆ Up one level',noSub:'No subfolders here',selNone:'Nothing selected',selN:'{n} selected, {size}',compare:'[Reference] ',checked:'✔ Selected',refN:'vs {n} · ',
+ noDup:'🎉 No duplicate or similar images found',groupN:'Group {n} · {c} images',notDup:'Not duplicates',
+ ph_list:'Listing files',ph_analyze:'Analyzing images',ph_compare:'Comparing images',
+ m_done:'Scan complete: {files} images, {groups} groups found',m_cancelled:'Cancelled (analyzed images are cached, next scan will be faster)',m_failed:'Scan failed: {error}',safe:'Safe to clean: {n} files, {size}',
+ errsN:'{n} files could not be read (skipped)',trashN:'Trash: {n} files',
+ needFolder:'Please choose a folder to scan first',noSafe:'Nothing is safe to delete automatically; please review variants and similar images yourself',
+ askTrash:'Move {n} files to the trash folder?\nYou can restore them later.',askWhole:'Warning: in {n} groups every image is selected, so nothing will be left in those groups.\nContinue?',stillMove:'Move anyway',
+ failedN:'{n} files were not moved:',restored:'Restored {n} files.',restSkip:'{n} stayed in the trash because a file with the same name already exists.',rescan:'Please scan again to refresh the list.',
+ askEmpty:'Permanently delete everything in the trash folder?\nThis cannot be undone!',
+ u_checking:'Checking…',u_latest:'You have the latest version ({v})',u_available:'New version {v} available (current {c})',u_downloading:'Downloading… {p}%',u_installing:'Downloaded. Tap "Install" in the system dialog.',
+ u_needPermission:'Please allow this app to "install unknown apps", then come back and tap "Download & install" again',u_error:'Update failed: {m}',u_browser:'Opened the download page in a new tab',
+ ue_network:'No connection, please check your network',ue_timeout:'Connection timed out, please try again later',ue_noRelease:'No version has been released yet',ue_http:'Server error ({d})',ue_notThisApp:'The downloaded file is not an installer for this app',
+ ue_notNewer:'The downloaded version is not newer',ue_redirect:'Unexpected download address',ue_storage:'Could not write the temporary file',ue_unknown:'Unknown error ({d})',
+ e_noFolder:'Folder not found',e_isTrash:'The trash folder cannot be scanned',e_busy:'A scan is running, please wait',e_trashLink:'The trash folder is a link; stopped for safety',e_modified:'The file changed after scanning; please scan again',
+ e_notReady:'Choose a folder and wait for the scan to finish first',e_badUrl:'Invalid address, please reopen the app',e_notFound:'Item not found, please scan again',e_badName:'Invalid file name encoding; please rename the file',e_generic:'Error: {detail}',e_net:'Cannot reach the app core, please reopen the app'}};
 const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelector(s),PER=20,APP=window.ImgdedupApp||null;
-const NAMES={keep:'建議保留',exact:'完全相同',same:'同圖低畫質',variant:'差分／局部不同',similar:'整體相似'};
-let sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,stateCache={};
+const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar'};
+let L='zh-Hant',langLoaded=false,sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,stateCache={},lastUpd=null,chipData=[];
+function detectLang(){const n=(navigator.language||'').toLowerCase();if(n.startsWith('zh'))return /cn|sg|hans/.test(n)?'zh-Hans':'zh-Hant';return n?'en':'zh-Hant'}
+function t(k,a){let s=(I18N[L]&&I18N[L][k])||I18N['zh-Hant'][k]||k;if(a)for(const x in a)s=s.split('{'+x+'}').join(a[x]);return s}
 const mb=n=>(n/1048576).toFixed(n<10485760?2:1)+' MB';
-async function api(u,body){const r=await fetch(u,{method:body?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
- const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
-function ask(msg,o={}){return new Promise(r=>{if(dlgResolve)dlgResolve(false);dlgResolve=r;$('#dlgMsg').textContent=msg;const y=$('#dlgYes');y.textContent=o.ok||'確定';y.className=o.danger?'danger':'primary';
- $('#dlgNo').textContent=o.cancel||'取消';$('#dlgNo').hidden=o.cancel===null;$('#dlg').hidden=false})}
+class AppError extends Error{constructor(code,args){super(code);this.code=code;this.args=args||{}}}
+async function api(u,body){let r;try{r=await fetch(u,{method:body?'POST':'GET',headers:{'X-Token':T,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})}catch(e){throw new AppError('net')}
+ let j={};try{j=await r.json()}catch(e){}if(!r.ok)throw new AppError(j.code||'generic',j.args||{detail:r.status});return j}
+function errText(e){return e instanceof AppError?t('e_'+e.code,e.args):t('e_generic',{detail:e.message})}
+function ask(msg,o={}){return new Promise(r=>{if(dlgResolve)dlgResolve(false);dlgResolve=r;$('#dlgMsg').textContent=msg;const y=$('#dlgYes');y.textContent=o.ok||t('ok');y.className=o.danger?'danger':'primary';
+ $('#dlgNo').textContent=t('cancel');$('#dlgNo').hidden=o.cancel===null;$('#dlg').hidden=false})}
 const tell=m=>ask(m,{cancel:null});
 function closeDlg(v){$('#dlg').hidden=true;const r=dlgResolve;dlgResolve=null;if(r)r(v)}
-const run=fn=>async(...a)=>{try{await fn(...a)}catch(e){tell(e.message)}};
+const run=fn=>async(...a)=>{try{await fn(...a)}catch(e){tell(errText(e))}};
 function el(tag,props,...kids){const e=Object.assign(document.createElement(tag),props||{});e.append(...kids);return e}
 const src=(kind,id)=>`/${kind}?id=${id}&t=${T}`;
 const scanMedia=r=>{if(APP&&r&&r.changed&&r.changed.length)try{APP.mediaScan(JSON.stringify(r.changed))}catch(e){}};
+// ── 語言 ──
+function applyLang(){document.documentElement.lang=L;for(const e of document.querySelectorAll('[data-t]'))e.textContent=t(e.dataset.t);
+ $('#path').placeholder=t('pathPh');document.title=t('appName');$('#title').textContent=$('#settings').hidden?t('appName'):t('settings');
+ for(const b of document.querySelectorAll('#langs button'))b.classList.toggle('on',b.dataset.lang===L);
+ paintChips();paintSel();if(lastUpd)paintUpdate(lastUpd);if(stateCache.version)paintState(stateCache);if(files.size)run(loadGroups)();if(view&&!$('#view').hidden)paintView()}
+async function setLang(l){L=l;applyLang();if(APP)try{APP.setLanguage(l)}catch(e){}await api('/api/lang',{lang:l})}
 // ── 資料夾 ──
 async function browse(p){const d=await api('/api/ls?path='+encodeURIComponent(p));if(d.path)$('#path').value=d.path;const box=$('#dirs');box.hidden=false;box.replaceChildren();
- if(d.parent)box.append(el('button',{textContent:'⬆ 上一層',onclick:run(()=>browse(d.parent))}));
+ if(d.parent)box.append(el('button',{textContent:t('up'),onclick:run(()=>browse(d.parent))}));
  for(const x of d.dirs)box.append(el('button',{textContent:'📁 '+x.name,onclick:run(()=>browse(x.path))}));
- if(!d.dirs.length)box.append(el('div',{className:'empty',textContent:'這裡沒有子資料夾'}))}
-async function loadChips(){const c=await api('/api/shortcuts');$('#chips').replaceChildren(...c.map(x=>el('button',{className:'chip',textContent:x.name,onclick:run(()=>browse(x.path))})))}
+ if(!d.dirs.length)box.append(el('div',{className:'empty',textContent:t('noSub')}))}
+function paintChips(){$('#chips').replaceChildren(...chipData.map(x=>el('button',{className:'chip',textContent:t('sc_'+x.name),onclick:run(()=>browse(x.path))})))}
+async function loadChips(){chipData=await api('/api/shortcuts');paintChips()}
 // ── 勾選與檢視 ──
-function paintSel(){let n=0;for(const s of sel.values())n+=s;$('#sel').textContent=sel.size?`已勾選 ${sel.size} 個，共 ${mb(n)}`:'尚未勾選';$('#trash').disabled=!sel.size;
+function paintSel(){let n=0;for(const s of sel.values())n+=s;$('#sel').textContent=sel.size?t('selN',{n:sel.size,size:mb(n)}):t('selNone');$('#trash').disabled=!sel.size;
  for(const c of document.querySelectorAll('.item')){const on=sel.has(+c.dataset.id);c.classList.toggle('on',on);c.querySelector('input').checked=on}}
 function toggle(f,on){if(on===undefined)on=!sel.has(f.id);on?sel.set(f.id,f.size):sel.delete(f.id);paintSel()}
 function openView(f){view={f,alt:false};$('#view').hidden=false;paintView()}
 function paintView(){const f=view.alt?files.get(view.f.ref_id):view.f;$('#vimg').src=src('full',f.id);
- $('#vinfo').textContent=`${view.alt?'【對照圖】':''}${NAMES[f.kind]}　${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　✔ 已勾選':''}\n${f.rel}`;
+ $('#vinfo').textContent=`${view.alt?t('compare'):''}${t(KIND[f.kind])}　${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
  $('#vcmp').hidden=!files.has(view.f.ref_id)}
 async function loadGroups(){const d=await api(`/api/groups?offset=${page*PER}&limit=${PER}`);total=d.total;
  if(page&&page*PER>=total){page=Math.max(0,Math.ceil(total/PER)-1);return loadGroups()}
  files=new Map();const box=$('#groups');box.replaceChildren();
- if(!total&&stateCache.message&&stateCache.message.startsWith('掃描完成'))box.append(el('div',{className:'card empty',textContent:'🎉 沒有找到重複或相似的圖片'}));
+ if(!total&&stateCache.message==='done')box.append(el('div',{className:'card empty',textContent:t('noDup')}));
  d.groups.forEach((g,i)=>{const grid=el('div',{className:'grid'});const pos=new Map(g.files.map((f,k)=>[f.id,k+1]));
   g.files.forEach((f,k)=>{files.set(f.id,f);const cb=el('input',{type:'checkbox',onchange:e=>toggle(f,e.target.checked)});
-   const ref=f.ref_id&&pos.has(f.ref_id)?`對照 ${pos.get(f.ref_id)}・`:'';
+   const ref=f.ref_id&&pos.has(f.ref_id)?t('refN',{n:pos.get(f.ref_id)}):'';
    const card=el('div',{className:'item'},el('img',{src:src('thumb',f.id),loading:'lazy',onclick:()=>openView(f)}),
-    el('label',null,cb,`${k+1}. `,el('span',{className:'tag '+f.kind,textContent:NAMES[f.kind]}),el('div',{className:'dim',textContent:`${ref}${f.w}×${f.h}・${mb(f.size)}`}),el('div',{className:'dim',textContent:f.rel})));
+    el('label',null,cb,`${k+1}. `,el('span',{className:'tag '+f.kind,textContent:t(KIND[f.kind])}),el('div',{className:'dim',textContent:`${ref}${f.w}×${f.h}・${mb(f.size)}`}),el('div',{className:'dim',textContent:f.rel})));
    card.dataset.id=f.id;grid.append(card)});
-  box.append(el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:`第 ${page*PER+i+1} 組・${g.files.length} 張`,style:'flex:1'}),
-   el('button',{textContent:'這組不是重複',hidden:g.files.every(f=>f.kind==='keep'||f.kind==='exact'),onclick:run(async()=>{await api('/api/ignore',{gid:g.gid});for(const f of g.files)sel.delete(f.id);await refresh()})})),grid))});
+  box.append(el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:t('groupN',{n:page*PER+i+1,c:g.files.length}),style:'flex:1'}),
+   el('button',{textContent:t('notDup'),hidden:g.files.every(f=>f.kind==='keep'||f.kind==='exact'),onclick:run(async()=>{await api('/api/ignore',{gid:g.gid});for(const f of g.files)sel.delete(f.id);await refresh()})})),grid))});
  $('#pager').hidden=total<=PER;$('#pageN').textContent=`${page+1} / ${Math.max(1,Math.ceil(total/PER))}`;$('#prev').disabled=!page;$('#next').disabled=(page+1)*PER>=total;paintSel()}
 // ── 狀態 ──
-async function poll(){const s=await api('/api/state');stateCache=s;releases=s.releases;$('#ver').textContent=APP?APP.version():s.version;
- if(s.root&&!$('#path').value)$('#path').value=s.root;
+function paintState(s){$('#ver').textContent=APP?APP.version():s.version;
  $('#status').hidden=!s.root;$('#cancel').hidden=!s.scanning;$('#scan').disabled=s.scanning;$('#prog').hidden=!s.scanning;
- const found=s.message.startsWith('掃描完成')?`，找到 ${s.groups} 組`:'';
- $('#msg').textContent=s.scanning?`${s.phase}… ${s.total?s.done+' / '+s.total:''}`:`${s.message}${found}${s.suggested?`\n可放心清理：${s.suggested} 個，${mb(s.suggestedBytes)}`:''}`;
- $('#msg').style.whiteSpace='pre-line';$('#legend').hidden=s.scanning||!s.groups;
+ const a=Object.assign({groups:s.groups},s.messageArgs||{});
+ $('#msg').textContent=s.scanning?`${t('ph_'+s.phase)}… ${s.total?s.done+' / '+s.total:''}`:(s.message?t('m_'+s.message,a):'')+(s.suggested?'\n'+t('safe',{n:s.suggested,size:mb(s.suggestedBytes)}):'');
+ $('#legend').hidden=s.scanning||!s.groups;
  if(s.total){$('#prog').max=s.total;$('#prog').value=s.done}else $('#prog').removeAttribute('value');
- $('#errs').hidden=!s.errorCount;$('#errs summary').textContent=`${s.errorCount} 個檔案讀不了（已略過）`;$('#errs div').textContent=s.errors.map(e=>e.rel+'：'+e.error).join('；');
- $('#trashRow').hidden=s.scanning||!s.trash;$('#trashN').textContent=`回收區：${s.trash} 個檔案`;
- $('#bar').hidden=s.scanning||!s.groups||!$('#settings').hidden;
+ $('#errs').hidden=!s.errorCount;$('#errs summary').textContent=t('errsN',{n:s.errorCount});$('#errs div').textContent=s.errors.map(e=>e.rel+'：'+(e.code?t('e_'+e.code):e.error)).join('；');
+ $('#trashRow').hidden=s.scanning||!s.trash;$('#trashN').textContent=t('trashN',{n:s.trash});
+ $('#bar').hidden=s.scanning||!s.groups||!$('#settings').hidden}
+async function poll(){const s=await api('/api/state');stateCache=s;releases=s.releases;
+ if(!langLoaded){langLoaded=true;L=s.lang||detectLang();applyLang();if(APP)try{APP.setLanguage(L)}catch(e){}}
+ if(s.root&&!$('#path').value)$('#path').value=s.root;paintState(s);
  if(APP&&s.scanning!==busy){busy=s.scanning;try{APP.setBusy(busy)}catch(e){}}
  clearTimeout(timer);if(s.scanning)timer=setTimeout(run(poll),700);else if(last||!$('#groups').childElementCount)await loadGroups();last=s.scanning}
 async function refresh(){await poll();await loadGroups()}
-function checkPerm(){if(!APP)return true;const ok=APP.hasStorage();$('#perm').hidden=ok;$('#pick').hidden=!ok;if(ok&&!$('#chips').childElementCount)run(loadChips)();return ok}
+function checkPerm(){if(!APP)return true;const ok=APP.hasStorage();$('#perm').hidden=ok;$('#pick').hidden=!ok;if(ok&&!chipData.length)run(loadChips)();return ok}
 // ── 設定與更新 ──
-function showSettings(on){$('#home').hidden=on;$('#settings').hidden=!on;$('#gear').hidden=on;$('#back').hidden=!on;$('#title').textContent=on?'設定':'重複圖片清理';
+function showSettings(on){$('#home').hidden=on;$('#settings').hidden=!on;$('#gear').hidden=on;$('#back').hidden=!on;$('#title').textContent=on?t('settings'):t('appName');
  $('#bar').hidden=on||!stateCache.groups||stateCache.scanning;scrollTo(0,0)}
-function paintUpdate(d){const m=$('#updMsg'),p=$('#updProg');p.hidden=d.state!=='downloading';$('#upd').disabled=['checking','downloading'].includes(d.state);
+function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='downloading';$('#upd').disabled=['checking','downloading'].includes(d.state);
  $('#inst').hidden=!['available','needPermission','error'].includes(d.state)||!d.canInstall;$('#inst').disabled=false;
- const t={checking:'正在檢查…',latest:`目前已是最新版本（${d.latest||''}）`,available:`有新版本 ${d.latest}（目前 ${d.current}）${d.notes?'\n'+d.notes:''}`,
-  downloading:`下載中… ${d.percent||0}%`,installing:'下載完成，請在系統視窗中按「安裝」',
-  needPermission:'請允許本 App「安裝未知應用程式」，回來後再按一次「下載並安裝」',error:'更新失敗：'+(d.message||'')}[d.state]||'';
- m.textContent=t;if(d.state==='downloading')p.value=d.percent||0}
+ let m='';
+ if(d.state==='checking')m=t('u_checking');else if(d.state==='latest')m=t('u_latest',{v:d.latest||''});
+ else if(d.state==='available')m=t('u_available',{v:d.latest,c:d.current})+(d.notes?'\n'+d.notes:'');
+ else if(d.state==='downloading'){m=t('u_downloading',{p:d.percent||0});p.value=d.percent||0}
+ else if(d.state==='installing')m=t('u_installing');else if(d.state==='needPermission')m=t('u_needPermission');
+ else if(d.state==='error')m=t('u_error',{m:t('ue_'+(d.code||'unknown'),{d:d.detail||''})});
+ $('#updMsg').textContent=m}
 window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='resume'){checkPerm();run(poll)()}};
 window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#view').hidden){$('#view').hidden=true;return true}
  if(!$('#settings').hidden){showSettings(false);return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
 // ── 按鈕 ──
 $('#dlgYes').onclick=()=>closeDlg(true);$('#dlgNo').onclick=()=>closeDlg(false);
 $('#gear').onclick=()=>showSettings(true);$('#back').onclick=()=>showSettings(false);
+for(const b of document.querySelectorAll('#langs button'))b.onclick=run(()=>setLang(b.dataset.lang));
 $('#permBtn').onclick=()=>APP&&APP.requestStorage();
-$('#upd').onclick=()=>{if(APP)APP.checkUpdate();else{window.open(releases,'_blank');$('#updMsg').textContent='已在新分頁開啟下載頁面'}};
+$('#upd').onclick=()=>{if(APP)APP.checkUpdate();else{window.open(releases,'_blank');$('#updMsg').textContent=t('u_browser')}};
 $('#inst').onclick=()=>{$('#inst').disabled=true;APP.installUpdate()};
 $('#browse').onclick=run(()=>$('#dirs').hidden?browse($('#path').value):($('#dirs').hidden=true));
-$('#scan').onclick=run(async()=>{if(!$('#path').value.trim())return tell('請先選擇要掃描的資料夾');await api('/api/scan',{path:$('#path').value.trim(),threshold:+$('#th').value});
+$('#scan').onclick=run(async()=>{if(!$('#path').value.trim())return tell(t('needFolder'));await api('/api/scan',{path:$('#path').value.trim(),threshold:+$('#th').value});
  sel.clear();page=0;$('#dirs').hidden=true;$('#groups').replaceChildren();$('#pager').hidden=true;last=true;await poll()});
 $('#cancel').onclick=run(()=>api('/api/cancel',{}));
-$('#suggest').onclick=run(async()=>{const d=await api('/api/suggested');for(const [id,s] of d.files)sel.set(id,s);paintSel();if(!d.files.length)tell('沒有可放心刪除的項目，差分和相似圖請自己判斷')});
+$('#suggest').onclick=run(async()=>{const d=await api('/api/suggested');for(const [id,s] of d.files)sel.set(id,s);paintSel();if(!d.files.length)tell(t('noSafe'))});
 $('#clear').onclick=()=>{sel.clear();paintSel()};
-$('#trash').onclick=run(async()=>{if(!await ask(`把 ${sel.size} 個檔案移到回收區？\n之後可以全部還原。`,{ok:'移到回收區',danger:true}))return;const ids=[...sel.keys()];let r=await api('/api/trash',{ids});
- if(r.needConfirm){if(!await ask(`注意：有 ${r.needConfirm} 組「整組都被勾選」，移走後那幾組一張都不留。\n確定嗎？`,{ok:'仍要移走',danger:true}))return;r=await api('/api/trash',{ids,force:true})}
- scanMedia(r);sel.clear();await refresh();if(r.failed.length)tell(`${r.failed.length} 個檔案沒有移動：\n`+r.failed.slice(0,8).map(f=>f.rel+'：'+f.error).join('\n'))});
-$('#restore').onclick=run(async()=>{const r=await api('/api/restore',{});scanMedia(r);await poll();tell(`已還原 ${r.restored} 個檔案${r.skipped?`，${r.skipped} 個因原位置有同名檔而留在回收區`:''}。\n請重新掃描以更新清單。`)});
-$('#empty').onclick=run(async()=>{if(!await ask('永久刪除回收區內所有檔案？\n這個動作無法復原！',{ok:'永久刪除',danger:true}))return;scanMedia(await api('/api/empty',{confirm:true}));await poll()});
+$('#trash').onclick=run(async()=>{if(!await ask(t('askTrash',{n:sel.size}),{ok:t('toTrash'),danger:true}))return;const ids=[...sel.keys()];let r=await api('/api/trash',{ids});
+ if(r.needConfirm){if(!await ask(t('askWhole',{n:r.needConfirm}),{ok:t('stillMove'),danger:true}))return;r=await api('/api/trash',{ids,force:true})}
+ scanMedia(r);sel.clear();await refresh();if(r.failed.length)tell(t('failedN',{n:r.failed.length})+'\n'+r.failed.slice(0,8).map(f=>f.rel+'：'+(f.code?t('e_'+f.code):f.error)).join('\n'))});
+$('#restore').onclick=run(async()=>{const r=await api('/api/restore',{});scanMedia(r);await poll();tell(t('restored',{n:r.restored})+(r.skipped?'\n'+t('restSkip',{n:r.skipped}):'')+'\n'+t('rescan'))});
+$('#empty').onclick=run(async()=>{if(!await ask(t('askEmpty'),{ok:t('empty'),danger:true}))return;scanMedia(await api('/api/empty',{confirm:true}));await poll()});
 $('#prev').onclick=run(async()=>{page--;await loadGroups();scrollTo(0,0)});$('#next').onclick=run(async()=>{page++;await loadGroups();scrollTo(0,0)});
 $('#vclose').onclick=()=>$('#view').hidden=true;$('#vcmp').onclick=()=>{view.alt=!view.alt;paintView()};
 $('#vsel').onclick=()=>{toggle(view.alt?files.get(view.f.ref_id):view.f);paintView()};
-$('#vinfo').style.whiteSpace='pre-line';
-if(checkPerm()&&!APP)run(loadChips)();run(poll)();
+L=detectLang();applyLang();if(checkPerm()&&!APP)run(loadChips)();run(poll)();
 </script></body></html>"""
 
 
@@ -761,12 +873,12 @@ def make_handler(app, token):
             if url.path == "/favicon.ico":
                 return self.send(204, b"", "image/x-icon")
             if not self.allowed(q):
-                return self.send(403, {"error": "網址不正確，請用程式顯示的完整網址開啟"})
+                return self.send(403, {"code": "badUrl"})
             try:
                 p = url.path
                 if post:
                     if self.headers.get("X-Token") is None:
-                        return self.send(403, {"error": "缺少權杖"})
+                        return self.send(403, {"code": "badUrl"})
                     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                     if p == "/api/scan":
                         app.start_scan(body["path"], body.get("threshold", 10))
@@ -778,6 +890,8 @@ def make_handler(app, token):
                         return self.send(200, app.move_to_trash(body["ids"], body.get("force") is True))
                     if p == "/api/ignore":
                         return self.send(200, app.ignore_group(body["gid"]))
+                    if p == "/api/lang":
+                        return self.send(200, app.set_lang(body.get("lang")))
                     if p == "/api/restore":
                         return self.send(200, app.restore())
                     if p == "/api/empty" and body.get("confirm") is True:
@@ -806,7 +920,7 @@ def make_handler(app, token):
                     if p in ("/thumb", "/full"):
                         f = app.by_id.get(int(q["id"][0]))
                         if not f:
-                            return self.send(404, {"error": "檔案不在清單中"})
+                            return self.send(404, {"code": "notFound"})
                         ext = os.path.splitext(f["path"])[1].lower()
                         if p == "/full" and ext not in (".tif", ".tiff", ".heic", ".heif"):
                             with open(f["path"], "rb") as fh:
@@ -818,11 +932,13 @@ def make_handler(app, token):
                         buf = io.BytesIO()
                         img.save(buf, "JPEG", quality=85)
                         return self.send(200, buf.getvalue(), "image/jpeg", "private, max-age=600")
-                return self.send(404, {"error": "沒有這個功能"})
+                return self.send(404, {"code": "notFound"})
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except UserError as e:
+                self.send(400, {"code": e.code, "args": e.args_})
             except Exception as e:
-                self.send(400, {"error": str(e)})
+                self.send(400, {"code": "generic", "args": {"detail": f"{type(e).__name__}: {e}"}})
 
         def do_GET(self):
             self.handle_request(False)

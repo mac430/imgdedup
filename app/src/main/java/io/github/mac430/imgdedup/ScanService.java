@@ -23,7 +23,7 @@ public class ScanService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "掃描進度",
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, Lang.text(this, "channel"),
                     NotificationManager.IMPORTANCE_LOW));
         }
         PendingIntent open = PendingIntent.getActivity(this, 0,
@@ -31,8 +31,8 @@ public class ScanService extends Service {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification n = new NotificationCompat.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_scan)
-                .setContentTitle("正在掃描圖片")
-                .setContentText("可以先切到其他 App，完成後回來查看結果")
+                .setContentTitle(Lang.text(this, "scanning"))
+                .setContentText(Lang.text(this, "scanningHint"))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(open)

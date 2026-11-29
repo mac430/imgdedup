@@ -20,6 +20,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
@@ -59,13 +60,18 @@ public class MainActivity extends ComponentActivity {
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
 
+        // 外層容器負責避開狀態列與導覽列（WebView 本身會忽略 padding）
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(bg);
         web = new WebView(this);
         web.setBackgroundColor(bg);
-        setContentView(web);
-        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), web);
+        root.addView(web, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), root);
         bars.setAppearanceLightStatusBars(!night);
         bars.setAppearanceLightNavigationBars(!night);
-        ViewCompat.setOnApplyWindowInsetsListener(web, (v, insets) -> {
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
             Insets i = insets.getInsets(WindowInsetsCompat.Type.systemBars()
                     | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
             v.setPadding(i.left, i.top, i.right, i.bottom);
@@ -105,7 +111,7 @@ public class MainActivity extends ComponentActivity {
         if (serverUrl != null) {
             web.loadUrl(serverUrl);
         } else {
-            showMessage(night, "正在啟動…", "第一次開啟需要幾秒鐘");
+            showMessage(night, Lang.text(this, "starting"), Lang.text(this, "startingHint"));
             new Thread(() -> startServer(night), "imgdedup-start").start();
         }
     }
@@ -122,7 +128,7 @@ public class MainActivity extends ComponentActivity {
             }
             runOnUiThread(() -> web.loadUrl(serverUrl));
         } catch (Throwable t) {
-            runOnUiThread(() -> showMessage(night, "啟動失敗", String.valueOf(t)));
+            runOnUiThread(() -> showMessage(night, Lang.text(this, "startFailed"), String.valueOf(t)));
         }
     }
 
@@ -223,6 +229,11 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void setBusy(boolean busy) {
             runOnUiThread(() -> MainActivity.this.setBusy(busy));
+        }
+
+        @JavascriptInterface
+        public void setLanguage(String lang) {
+            Lang.set(MainActivity.this, lang);
         }
 
         @JavascriptInterface

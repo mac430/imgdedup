@@ -20,12 +20,18 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Map;
 
-/** 從 GitHub Releases 檢查並安裝新版。 */
+import javax.net.ssl.SSLException;
+
+/** 從 GitHub Releases 檢查並安裝新版。錯誤只回傳代碼，文字由網頁依語言顯示。 */
 class Updater {
     static final String LATEST_API = "https://api.github.com/repos/mac430/imgdedup/releases/latest";
 
@@ -33,11 +39,22 @@ class Updater {
         void emit(String name, String json);
     }
 
+    /** 帶錯誤代碼的例外，代碼對應網頁裡的 ue_xxx 文字 */
+    static class UpdateError extends Exception {
+        final String code;
+        final String detail;
+
+        UpdateError(String code, String detail) {
+            super(code);
+            this.code = code;
+            this.detail = detail;
+        }
+    }
+
     private final Activity act;
     private final Sink sink;
     private volatile boolean working;
     private volatile String apkUrl;
-    private volatile String latest = "";
 
     Updater(Activity act, Sink sink) {
         this.act = act;
@@ -73,13 +90,13 @@ class Updater {
         new Thread(() -> {
             try {
                 send("checking", new JSONObject());
-                HttpURLConnection c = open(LATEST_API);
-                c.setRequestProperty("Accept", "application/vnd.github+json");
+                HttpURLConnection c = open(LATEST_API,
+                        Collections.singletonMap("Accept", "application/vnd.github+json"));
                 int code = c.getResponseCode();
-                if (code == 404) throw new IOException("目前還沒有發布任何版本");
-                if (code != 200) throw new IOException("GitHub 回應 " + code);
+                if (code == 404) throw new UpdateError("noRelease", "");
+                if (code != 200) throw new UpdateError("http", String.valueOf(code));
                 JSONObject j = new JSONObject(new String(readAll(c.getInputStream()), StandardCharsets.UTF_8));
-                latest = j.getString("tag_name").replaceFirst("^v", "");
+                String latest = j.getString("tag_name").replaceFirst("^v", "");
                 apkUrl = null;
                 JSONArray assets = j.optJSONArray("assets");
                 for (int i = 0; assets != null && i < assets.length(); i++) {
@@ -109,17 +126,20 @@ class Updater {
         if (Build.VERSION.SDK_INT >= 26 && !act.getPackageManager().canRequestPackageInstalls()) {
             act.runOnUiThread(() -> act.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + act.getPackageName()))));
-            send("needPermission", jsonOrEmpty("canInstall", true));
+            try {
+                send("needPermission", new JSONObject().put("canInstall", true));
+            } catch (Exception ignored) {
+            }
             return;
         }
         working = true;
         new Thread(() -> {
             try {
                 File dir = new File(act.getCacheDir(), "updates");
-                if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("無法建立暫存資料夾");
+                if (!dir.isDirectory() && !dir.mkdirs()) throw new UpdateError("storage", "");
                 File apk = new File(dir, "imgdedup.apk");
-                HttpURLConnection c = open(apkUrl);
-                if (c.getResponseCode() != 200) throw new IOException("下載失敗（" + c.getResponseCode() + "）");
+                HttpURLConnection c = open(apkUrl, Collections.emptyMap());
+                if (c.getResponseCode() != 200) throw new UpdateError("http", String.valueOf(c.getResponseCode()));
                 long total = c.getContentLengthLong();
                 try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(apk)) {
                     byte[] buf = new byte[64 * 1024];
@@ -137,9 +157,9 @@ class Updater {
                 }
                 PackageInfo info = act.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
                 if (info == null || !act.getPackageName().equals(info.packageName))
-                    throw new IOException("下載的檔案不是這個 App 的安裝檔");
+                    throw new UpdateError("notThisApp", "");
                 if (PackageInfoCompat.getLongVersionCode(info) <= localCode())
-                    throw new IOException("下載的版本沒有比較新");
+                    throw new UpdateError("notNewer", "");
                 Uri uri = FileProvider.getUriForFile(act, act.getPackageName() + ".files", apk);
                 Intent i = new Intent(Intent.ACTION_VIEW)
                         .setDataAndType(uri, "application/vnd.android.package-archive")
@@ -154,23 +174,26 @@ class Updater {
         }, "imgdedup-download").start();
     }
 
-    private static HttpURLConnection open(String url) throws IOException {
+    /** 開啟連線並自己處理轉址；所有標頭都要在連線前設定 */
+    private static HttpURLConnection open(String url, Map<String, String> headers) throws IOException, UpdateError {
         for (int hop = 0; hop < 6; hop++) {
             HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(15000);
             c.setReadTimeout(30000);
             c.setInstanceFollowRedirects(false);
             c.setRequestProperty("User-Agent", "imgdedup-android");
+            for (Map.Entry<String, String> h : headers.entrySet()) c.setRequestProperty(h.getKey(), h.getValue());
             int code = c.getResponseCode();
-            if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
-                url = new URL(new URL(url), c.getHeaderField("Location")).toString();
-                if (!url.startsWith("https://")) throw new IOException("不安全的下載網址");
+            String loc = c.getHeaderField("Location");
+            if (code >= 300 && code < 400 && loc != null) {
+                url = new URL(new URL(url), loc).toString();
+                if (!url.startsWith("https://")) throw new UpdateError("redirect", "");
                 c.disconnect();
                 continue;
             }
             return c;
         }
-        throw new IOException("轉址次數過多");
+        throw new UpdateError("redirect", "");
     }
 
     private static byte[] readAll(InputStream in) throws IOException {
@@ -183,24 +206,21 @@ class Updater {
     }
 
     private void fail(Exception e) {
-        String msg = e instanceof UnknownHostException ? "無法連線，請檢查網路"
-                : e.getMessage() != null ? e.getMessage() : e.toString();
-        send("error", safe(msg));
-    }
-
-    private JSONObject safe(String msg) {
-        try {
-            return new JSONObject().put("message", msg).put("canInstall", apkUrl != null);
-        } catch (Exception e) {
-            return new JSONObject();
+        String code, detail = "";
+        if (e instanceof UpdateError) {
+            code = ((UpdateError) e).code;
+            detail = ((UpdateError) e).detail;
+        } else if (e instanceof UnknownHostException || e instanceof ConnectException || e instanceof SSLException) {
+            code = "network";
+        } else if (e instanceof SocketTimeoutException) {
+            code = "timeout";
+        } else {
+            code = "unknown";
+            detail = e.getClass().getSimpleName();
         }
-    }
-
-    private static JSONObject jsonOrEmpty(String k, Object v) {
         try {
-            return new JSONObject().put(k, v);
-        } catch (Exception e) {
-            return new JSONObject();
+            send("error", new JSONObject().put("code", code).put("detail", detail).put("canInstall", apkUrl != null));
+        } catch (Exception ignored) {
         }
     }
 
