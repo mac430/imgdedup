@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -54,6 +55,33 @@ def check(groups):
     assert "b.png" not in kinds and "c.png" not in kinds
 
 
+def check_dir_cache(root, db):
+    """資料夾沒變就不重新讀；新增、刪除檔案要反映出來；只有大小相同的檔案才算 SHA-256"""
+    files, _, groups = run(root, db)
+    shas = {os.path.basename(f["rel"]): f["sha"] for f in files}
+    assert shas["a.png"] == shas["a_copy.png"] and not shas["a.png"].startswith("u:")
+    assert shas["b.png"].startswith("u:"), "大小獨一無二的檔案不必算 SHA-256"
+
+    real, calls = os.scandir, []
+
+    def counting(path="."):
+        calls.append(path)
+        return real(path)
+    os.scandir = counting
+    try:
+        run(root, db)
+        assert not calls, f"資料夾沒變卻重新讀取：{calls}"
+        time.sleep(0.05)
+        Image.new("RGB", (64, 64), "red").save(os.path.join(root, "sub", "new.png"))
+        os.remove(os.path.join(root, "c.png"))
+        files, _, _ = run(root, db)
+        names = {os.path.basename(f["rel"]) for f in files}
+        assert "new.png" in names and "c.png" not in names, names
+        assert calls == [os.path.join(root, "sub"), root] or set(calls) == {root, os.path.join(root, "sub")}, calls
+    finally:
+        os.scandir = real
+
+
 def main():
     tmp = tempfile.mkdtemp()
     try:
@@ -72,6 +100,7 @@ def main():
             check(run(root, os.path.join(tmp, "b.db"))[2])
         finally:
             m.popcount = saved
+        check_dir_cache(root, os.path.join(tmp, "c.db"))
         print("全部測試通過")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

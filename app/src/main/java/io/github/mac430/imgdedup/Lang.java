@@ -39,6 +39,10 @@ final class Lang {
             case "scanningHint": return new String[]{"可以先切到其他 App，完成後回來查看結果",
                     "可以先切到其他 App，完成后回来查看结果",
                     "You can switch to other apps and come back when it finishes"}[i];
+            case "resultsChannel": return new String[]{"背景掃描結果", "后台扫描结果", "Background scan results"}[i];
+            case "bgDone": return new String[]{"背景掃描完成", "后台扫描完成", "Background scan finished"}[i];
+            case "bgFound": return new String[]{"找到 {n} 組重複或相似的圖片，點一下查看",
+                    "找到 {n} 组重复或相似的图片，点一下查看", "Found {n} groups of duplicate or similar images. Tap to review."}[i];
             default: return key;
         }
     }

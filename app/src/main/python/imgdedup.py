@@ -23,12 +23,13 @@ import os
 import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -84,7 +85,12 @@ MAX_UPSCALE_PIXELS = 36_000_000
 DEFAULT_SETTINGS = {
     "lang": None, "threshold": 10, "keepResults": True, "excludes": [], "keepRule": "resolution",
     "preferDirs": [], "trashAutoClean": True, "thumb": "m", "rotation": True, "trashRoots": [],
+    "autoScan": False, "lastRoot": None,
 }
+THUMB_SIZE = 512       # 向系統要的縮圖大小（Android 相簿已產生的縮圖）
+THUMBS = None          # Android 版：Java 的 Thumbs 類別；電腦／Termux 版為 None
+_APP = None            # 同一個程序只有一個 App（前景介面與背景掃描共用）
+IS_ANDROID = False
 STAT_KEYS = ("scans", "scanned", "trashed", "trashedBytes", "deleted", "deletedBytes", "restored", "upscaled")
 TRASH_DAYS = 30
 
@@ -144,14 +150,54 @@ def phash8(img):
     return "".join(f"{_hash(np.ascontiguousarray(orient(px, t))):016x}" for t in range(8)), bool(px.std() < 4)
 
 
-def analyze(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    sha = hashlib.sha256(data).hexdigest()
-    img, w, h, animated, alpha = load_rgb(io.BytesIO(data), SIG)
+def thumb_image(thumbs, path, w, h):
+    """向 Android 要系統縮圖（已轉成白底 RGB）。拿不到或比例不對就回傳 None"""
+    try:
+        data = thumbs.get(path, THUMB_SIZE)
+    except Exception:
+        return None
+    if data is None:
+        return None
+    b = bytes(data)
+    if len(b) < 9:
+        return None
+    tw, th = struct.unpack(">ii", b[:8])
+    if tw <= 0 or th <= 0 or len(b) != 9 + tw * th * 3:
+        return None
+    if abs((tw / th) / (w / h) - 1) > 0.05:      # 方向或裁切不一致，改用原圖
+        return None
+    return Image.frombytes("RGB", (tw, th), b[9:]), b[8] == 1
+
+
+def analyze(path, thumbs=None):
+    """算指紋。不讀整個檔案算 SHA-256（只有大小相同的檔案之後才需要）"""
+    if thumbs is not None:
+        try:
+            with Image.open(path) as im:          # 只讀檔頭
+                w, h = im.size
+                orientation = im.getexif().get(0x0112, 1) or 1
+                animated = bool(getattr(im, "is_animated", False))
+            if orientation == 1 and not animated:
+                got = thumb_image(thumbs, path, w, h)
+                if got:
+                    img, alpha = got
+                    ph8, flat = phash8(img)
+                    return {"sha": None, "phash": ph8[:16], "ph8": ph8, "w": w, "h": h,
+                            "flat": int(flat), "animated": 0, "alpha": int(alpha)}
+        except Exception:
+            pass
+    img, w, h, animated, alpha = load_rgb(path, SIG)
     ph8, flat = phash8(img)
-    return {"sha": sha, "phash": ph8[:16], "ph8": ph8, "w": w, "h": h,
+    return {"sha": None, "phash": ph8[:16], "ph8": ph8, "w": w, "h": h,
             "flat": int(flat), "animated": int(animated), "alpha": int(alpha)}
+
+
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def signature(path):
@@ -203,6 +249,7 @@ def open_db(path):
     db.execute("CREATE TABLE IF NOT EXISTS ignored(a TEXT, b TEXT, PRIMARY KEY(a, b))")
     db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS results(k TEXT PRIMARY KEY, v TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime INT, data TEXT)")
     if "ph8" not in [r[1] for r in db.execute("PRAGMA table_info(files)")]:
         db.execute("ALTER TABLE files ADD COLUMN ph8 TEXT")
     return db
@@ -212,48 +259,123 @@ def is_under(path, folders):
     return any(path == d or path.startswith(d.rstrip(os.sep) + os.sep) for d in folders)
 
 
-def walk_images(root, excludes=()):
+def skip_dir(base, name, excludes):
+    return (name.startswith(".") or name == TRASH
+            or (name in ("data", "obb") and os.path.basename(base) == "Android")
+            or is_under(os.path.realpath(os.path.join(base, name)), excludes))
+
+
+def walk_images(root, excludes=(), cache=None, fresh=None):
+    """列出圖片。cache：{資料夾: (mtime, 子資料夾, 檔案)}；資料夾修改時間沒變就直接用上次的清單，
+    不必重新讀資料夾和每個檔案的資訊。新讀到的資料夾放進 fresh"""
     seen = set()
     excludes = [os.path.realpath(d) for d in excludes]
-    for base, dirs, names in os.walk(root):
-        dirs[:] = [d for d in dirs
-                   if not d.startswith(".") and d != TRASH
-                   and not (d in ("data", "obb") and os.path.basename(base) == "Android")
-                   and not is_under(os.path.realpath(os.path.join(base, d)), excludes)]
-        for name in names:
-            if name.startswith(".") or os.path.splitext(name)[1].lower() not in EXTS:
-                continue
-            p = os.path.join(base, name)
-            if os.path.islink(p):
-                continue
+    cache = cache or {}
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        try:
+            dm = os.stat(d).st_mtime_ns
+        except OSError:
+            continue
+        c = cache.get(d)
+        if c and c[0] == dm:
+            subdirs, entries = c[1], c[2]
+        else:
+            subdirs, entries = [], []
             try:
-                st = os.stat(p)
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            if e.is_symlink():
+                                continue
+                            if e.is_dir():
+                                subdirs.append(e.name)
+                            elif not e.name.startswith(".") and os.path.splitext(e.name)[1].lower() in EXTS:
+                                st = e.stat()
+                                entries.append([e.name, st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino])
+                        except OSError:
+                            continue
             except OSError:
                 continue
-            if st.st_ino:                      # 同一實體檔（硬連結）只算一次
-                key = (st.st_dev, st.st_ino)
-                if key in seen:
+            if fresh is not None:
+                fresh[d] = (dm, subdirs, entries)
+        stack += [os.path.join(d, n) for n in sorted(subdirs, reverse=True) if not skip_dir(d, n, excludes)]
+        for name, size, mtime, dev, ino in entries:
+            if ino:                                # 同一實體檔（硬連結）只算一次
+                if (dev, ino) in seen:
                     continue
-                seen.add(key)
-            yield p, st
+                seen.add((dev, ino))
+            yield os.path.join(d, name), size, mtime
 
 
-def collect(root, db_path, progress, cancel, workers, excludes=()):
+def load_dir_cache(db, root):
+    rows = db.execute("SELECT path, mtime, data FROM dirs WHERE path=? OR (path>=? AND path<?)",
+                      (root, root.rstrip(os.sep) + os.sep, root.rstrip(os.sep) + chr(ord(os.sep) + 1))).fetchall()
+    out = {}
+    for path, mtime, data in rows:
+        try:
+            sub, ent = json.loads(data)
+            out[path] = (mtime, sub, ent)
+        except ValueError:
+            pass
+    return out
+
+
+def resolve_sha(files, db_path, workers, progress=None, cancel=None):
+    """只有大小相同的檔案才可能完全相同，只對它們讀檔算 SHA-256；其他用路徑當代號"""
+    counts = Counter(f["size"] for f in files)
+    need = [f for f in files if counts[f["size"]] > 1 and (not f["sha"] or f["sha"].startswith("u:"))]
+    if need:
+        db = open_db(db_path)
+
+        def work(f):
+            if cancel is not None and cancel.is_set():
+                return f, None
+            try:
+                return f, file_sha(f["path"])
+            except OSError:
+                return f, None
+        with ThreadPoolExecutor(workers) as pool:
+            for i, (f, sha) in enumerate(pool.map(work, need)):
+                if sha:
+                    f["sha"] = sha
+                    db.execute("UPDATE files SET sha=? WHERE path=? AND size=? AND mtime=?",
+                               (sha, f["path"], f["size"], f["mtime"]))
+                if progress:
+                    progress("hash", i + 1, len(need))
+        db.commit()
+        db.close()
+    for f in files:
+        if not f["sha"]:
+            f["sha"] = "u:" + f["path"]
+
+
+def collect(root, db_path, progress, cancel, workers, excludes=(), thumbs=None):
     db = open_db(db_path)
     progress("list", 0, 0)
-    found = list(walk_images(root, excludes))
+    fresh = {}
+    found = list(walk_images(root, excludes, load_dir_cache(db, root), fresh))
+    for d, (mtime, sub, ent) in fresh.items():
+        db.execute("INSERT OR REPLACE INTO dirs VALUES(?,?,?)", (d, mtime, json.dumps([sub, ent])))
+    db.commit()
+    if thumbs is not None:
+        try:
+            thumbs.prepare()                    # 先建立「路徑 → 相簿編號」對照表
+        except Exception:
+            thumbs = None
     files, errors, todo = [], [], []
     cols = ("sha", "phash", "w", "h", "flat", "animated", "alpha", "ph8")
-    for p, st in found:
+    for p, size, mtime in found:
         try:
             p.encode("utf-8")
         except UnicodeEncodeError:
             errors.append({"rel": os.path.relpath(p, root).encode("utf-8", "replace").decode(),
                            "error": "", "code": "badName"})
             continue
-        base = {"path": p, "rel": os.path.relpath(p, root), "size": st.st_size, "mtime": st.st_mtime_ns}
+        base = {"path": p, "rel": os.path.relpath(p, root), "size": size, "mtime": mtime}
         row = db.execute("SELECT sha,phash,w,h,flat,animated,alpha,ph8 FROM files WHERE path=? AND size=?"
-                         " AND mtime=? AND ver=?", (p, st.st_size, st.st_mtime_ns, CACHE_VERSION)).fetchone()
+                         " AND mtime=? AND ver=?", (p, size, mtime, CACHE_VERSION)).fetchone()
         if row:
             files.append({**base, **dict(zip(cols, row))})
         else:
@@ -263,7 +385,7 @@ def collect(root, db_path, progress, cancel, workers, excludes=()):
         if cancel.is_set():
             return base, None, None
         try:
-            return base, analyze(base["path"]), None
+            return base, analyze(base["path"], thumbs), None
         except Exception as e:  # 壞檔不該讓整次掃描中斷
             return base, None, f"{type(e).__name__}: {e}"
 
@@ -286,6 +408,8 @@ def collect(root, db_path, progress, cancel, workers, excludes=()):
             progress("analyze", done, total)
     db.commit()
     db.close()
+    if not cancel.is_set():
+        resolve_sha(files, db_path, workers, progress, cancel)
     return files, errors
 
 
@@ -464,6 +588,8 @@ class App:
         self.upscaler = _java_upscaler()
         self.job = None            # 超解析度工作狀態
         self.job_cancel = threading.Event()
+        self.ready = threading.Event()
+        self.last_active = 0.0     # 最後一次有人操作介面的時間（背景掃描會避開）
         open_db(db_path).close()
         threading.Thread(target=self._startup, daemon=True).start()
 
@@ -512,10 +638,16 @@ class App:
             "trashAutoClean": lambda v: isinstance(v, bool),
             "thumb": lambda v: v in ("s", "m", "l"),
             "rotation": lambda v: isinstance(v, bool),
+            "autoScan": lambda v: isinstance(v, bool),
         }
         for k, v in patch.items():
             if k not in checks or not checks[k](v):
                 raise UserError("generic", detail=f"{k}={v!r}")
+        patch = dict(patch)
+        if patch.get("autoScan") is True:
+            patch["keepResults"] = True      # 背景掃描的結果要保存，打開 App 才看得到
+        if patch.get("keepResults") is False:
+            patch["autoScan"] = False
         for k, v in patch.items():
             if k in ("excludes", "preferDirs"):
                 v = sorted({os.path.realpath(os.path.expanduser(x)) for x in v})
@@ -537,6 +669,18 @@ class App:
             for k, v in inc.items():
                 st[k] = st.get(k, 0) + int(v)
             self._write("settings", "stats", st)
+
+    def clear_cache(self):
+        with self.lock:
+            if self.scanning:
+                raise UserError("busy")
+            db = open_db(self.db_path)
+            db.execute("DELETE FROM files")
+            db.execute("DELETE FROM dirs")
+            db.commit()
+            db.execute("VACUUM")
+            db.close()
+        return {}
 
     def reset_stats(self):
         self._write("settings", "stats", None)
@@ -573,6 +717,8 @@ class App:
                 self.load_results()
         except Exception:
             pass
+        finally:
+            self.ready.set()
 
     def save_results(self):
         if not self.root or not self.settings()["keepResults"]:
@@ -631,6 +777,7 @@ class App:
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
             self.message_args = {}
             self.cancel.clear()
+        self._write("settings", "lastRoot", root)
         threading.Thread(target=self._scan, daemon=True).start()
 
     def _progress(self, phase, done, total):
@@ -642,7 +789,7 @@ class App:
             if cfg["trashAutoClean"]:
                 self.purge_trash(self.root)
             files, errors = collect(self.root, self.db_path, self._progress, self.cancel, self.workers,
-                                    cfg["excludes"])
+                                    cfg["excludes"], THUMBS)
             groups = [] if self.cancel.is_set() else build_groups(
                 files, self.threshold, self.ignored(), self._progress, self.cancel, self.workers,
                 **self._group_opts())
@@ -675,6 +822,7 @@ class App:
                     "suggestedBytes": sum(f["size"] for f in sug),
                     "errors": self.errors[:30], "errorCount": len(self.errors),
                     "trash": len(self.read_manifest()), "canUpscale": self.upscaler is not None,
+                    "android": IS_ANDROID,
                     "gpu": bool(self.upscaler and self.upscaler.gpu()), "job": job}
 
     # ── 回收區 ──
@@ -876,11 +1024,12 @@ class App:
             try:
                 cfg = self.settings()
                 files, errors = collect(root, self.db_path, self._progress, self.cancel, self.workers,
-                                        cfg["excludes"])
+                                        cfg["excludes"], THUMBS)
                 if not any(f["path"] == target for f in files):
                     st = os.stat(target)
                     files.append({"path": target, "rel": os.path.basename(target), "size": st.st_size,
                                   "mtime": st.st_mtime_ns, **analyze(target)})
+                    resolve_sha(files, self.db_path, self.workers)
                 me = next(f for f in files if f["path"] == target)
                 groups = build_groups(files, 14, self.ignored(), self._progress, self.cancel, self.workers,
                                       **self._group_opts())
@@ -1138,8 +1287,10 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 <div class="seg" id="thumbSeg"><button data-v="s" data-t="thumbS"></button><button data-v="m" data-t="thumbM"></button><button data-v="l" data-t="thumbL"></button></div></div>
 <div class="card"><h3 data-t="scanSettings"></h3>
 <div class="set"><div class="txt"><div data-t="rotation"></div><div class="dim" data-t="rotationHint"></div></div><button class="switch" id="swRotation"></button></div>
+<div class="set" id="autoRow" hidden><div class="txt"><div data-t="autoScan"></div><div class="dim" data-t="autoScanHint"></div></div><button class="switch" id="swAuto"></button></div>
 <div class="set" style="display:block"><div class="row"><div class="txt" style="flex:1"><div data-t="excludes"></div><div class="dim" data-t="excludesHint"></div></div><button class="small" id="addExclude" data-t="add"></button></div>
-<div class="folders" id="excludeList"></div></div></div>
+<div class="folders" id="excludeList"></div></div>
+<div class="set"><div class="txt"><div data-t="cacheTitle"></div><div class="dim" data-t="cacheHint"></div></div><button class="small" id="clearCache" data-t="clearCache"></button></div></div>
 <div class="card"><h3 data-t="keepTitle"></h3><div class="opts" id="ruleOpts"></div>
 <div class="set" style="display:block;margin-top:8px"><div class="row"><div class="txt" style="flex:1"><div data-t="prefer"></div><div class="dim" data-t="preferHint"></div></div><button class="small" id="addPrefer" data-t="add"></button></div>
 <div class="folders" id="preferList"></div></div></div>
@@ -1216,7 +1367,7 @@ const I18N={
  upTitle:'超解析度',upIntro:'放大並修復低畫質圖片。結果另存成新檔（檔名加上模型與倍率），原圖不會被修改。',upModel:'模型',upScale:'倍率',upDenoise:'去噪',
  um_realcugan:'動漫圖效果通常較好（建議）',um_waifu2x:'較保守，線條較柔和',dnOff:'關',dnLow:'低',dnHigh:'高',
  upGpu:'使用手機 GPU 加速',upCpu:'這台裝置無法使用 GPU，會用 CPU 處理（較慢）',upCount:'已選 {n} / {t} 張',selectAll:'全選',upStart:'開始放大',
- upRunning:'處理中… {d} / {t}',upDone:'完成：成功 {ok} 張，失敗 {f} 張',upNone:'請至少選一張圖片',upOk:'✔ {name} → {out}'},
+ upRunning:'處理中… {d} / {t}',upDone:'完成：成功 {ok} 張，失敗 {f} 張',upNone:'請至少選一張圖片',upOk:'✔ {name} → {out}',ph_hash:'比對檔案內容',autoScan:'充電時自動在背景掃描',autoScanHint:'只在充電且電量充足時執行，最多每 6 小時一次，掃描上次選的資料夾；下次打開 App 就能直接看到結果',cacheTitle:'掃描快取',cacheHint:'結果怪怪的（例如檔案改過卻沒重新分析）時可以清除；下次掃描會重新分析全部圖片',clearCache:'清除',askClearCache:'清除掃描快取？\n下次掃描會重新分析所有圖片，需要比較久。',cacheCleared:'已清除掃描快取'},
 'zh-Hans':{appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
  folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
  th_6:'只列出几乎一模一样的图片，最不容易误判',th_10:'推荐设置：重复、低画质版与明显的差分都会列出',th_14:'连构图相近的图片也列出，需要自己多检查',
@@ -1256,7 +1407,7 @@ const I18N={
  upTitle:'超分辨率',upIntro:'放大并修复低画质图片。结果另存为新文件（文件名加上模型与倍率），原图不会被修改。',upModel:'模型',upScale:'倍率',upDenoise:'降噪',
  um_realcugan:'动漫图效果通常较好（推荐）',um_waifu2x:'较保守，线条较柔和',dnOff:'关',dnLow:'低',dnHigh:'高',
  upGpu:'使用手机 GPU 加速',upCpu:'这台设备无法使用 GPU，会用 CPU 处理（较慢）',upCount:'已选 {n} / {t} 张',selectAll:'全选',upStart:'开始放大',
- upRunning:'处理中… {d} / {t}',upDone:'完成：成功 {ok} 张，失败 {f} 张',upNone:'请至少选一张图片',upOk:'✔ {name} → {out}'},
+ upRunning:'处理中… {d} / {t}',upDone:'完成：成功 {ok} 张，失败 {f} 张',upNone:'请至少选一张图片',upOk:'✔ {name} → {out}',ph_hash:'比对文件内容',autoScan:'充电时自动在后台扫描',autoScanHint:'只在充电且电量充足时执行，最多每 6 小时一次，扫描上次选的文件夹；下次打开 App 就能直接看到结果',cacheTitle:'扫描缓存',cacheHint:'结果不对劲（例如文件改过却没重新分析）时可以清除；下次扫描会重新分析全部图片',clearCache:'清除',askClearCache:'清除扫描缓存？\n下次扫描会重新分析所有图片，需要比较久。',cacheCleared:'已清除扫描缓存'},
 'en':{appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
  folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
  th_6:'Only near-identical images; fewest false matches',th_10:'Recommended: duplicates, lower-quality copies and clear variants',th_14:'Also lists images with similar composition; review carefully',
@@ -1296,7 +1447,7 @@ const I18N={
  upTitle:'Super-resolution',upIntro:'Upscale and clean up low-quality images. Results are saved as new files (model and scale added to the name); originals are not changed.',upModel:'Model',upScale:'Scale',upDenoise:'Denoise',
  um_realcugan:'Usually better for anime art (recommended)',um_waifu2x:'More conservative, softer lines',dnOff:'Off',dnLow:'Low',dnHigh:'High',
  upGpu:'Using the phone GPU',upCpu:'GPU not available on this device; using the CPU (slower)',upCount:'{n} / {t} selected',selectAll:'Select all',upStart:'Start',
- upRunning:'Working… {d} / {t}',upDone:'Done: {ok} succeeded, {f} failed',upNone:'Please select at least one image',upOk:'✔ {name} → {out}'}};
+ upRunning:'Working… {d} / {t}',upDone:'Done: {ok} succeeded, {f} failed',upNone:'Please select at least one image',upOk:'✔ {name} → {out}',ph_hash:'Comparing file contents',autoScan:'Scan in the background while charging',autoScanHint:'Runs only while charging with enough battery, at most every 6 hours, on the last scanned folder; results are ready the next time you open the app',cacheTitle:'Scan cache',cacheHint:'Clear it if results look wrong (e.g. an edited file was not re-analyzed); the next scan re-analyzes every image',clearCache:'Clear',askClearCache:'Clear the scan cache?\nThe next scan will re-analyze every image and take longer.',cacheCleared:'Scan cache cleared'}};
 const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelector(s),PER=20,APP=window.ImgdedupApp||null;
 const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar',rotated:'k_rotated'};
 const RULES=['resolution','size','oldest','newest'],CELL={s:'104px',m:'150px',l:'220px'};
@@ -1329,7 +1480,8 @@ function applyLang(){document.documentElement.lang=L;for(const e of document.que
  $('#path').placeholder=t('pathPh');document.title=t('appName');show(current);segPaint($('#langs'),L);
  paintChips();paintSel();paintThreshold();if(lastUpd)paintUpdate(lastUpd);if(stateCache.version)paintState(stateCache);if(files.size)run(loadGroups)();if(view&&!$('#view').hidden)paintView()}
 async function setLang(l){L=l;applyLang();if(APP)try{APP.setLanguage(l)}catch(e){}await saveSetting({lang:l})}
-async function saveSetting(patch){cfg=await api('/api/settings',patch);stateCache.settings=cfg;applyCfg()}
+async function saveSetting(patch){const prev=!!cfg.autoScan;cfg=await api('/api/settings',patch);stateCache.settings=cfg;applyCfg();
+ if(APP&&APP.setAutoScan&&prev!==!!cfg.autoScan)try{APP.setAutoScan(!!cfg.autoScan)}catch(e){}}
 function applyCfg(){document.documentElement.style.setProperty('--cell',CELL[cfg.thumb]||CELL.m);paintThreshold();if(current==='settings')paintSettings()}
 // ── 相似範圍 ──
 function paintThreshold(){const v=cfg.threshold||10;segPaint($('#thSeg'),v);$('#thHint').textContent=t('th_'+v)}
@@ -1403,7 +1555,7 @@ function paintStats(){const s=stateCache.stats||{};const cell=(k,v)=>el('div',{c
 function folderList(box,key){const list=cfg[key]||[];box.replaceChildren(...(list.length?list.map(p=>el('div',{className:'folder'},el('span',{textContent:p}),
   el('button',{textContent:'✕',title:t('remove'),onclick:run(()=>saveSetting({[key]:list.filter(x=>x!==p)}))}))):[el('div',{className:'dim',textContent:t('noneYet')})]))}
 function paintSettings(){paintStats();segPaint($('#langs'),L);segPaint($('#thumbSeg'),cfg.thumb||'m');
- $('#swRotation').classList.toggle('on',!!cfg.rotation);$('#swKeep').classList.toggle('on',!!cfg.keepResults);$('#swClean').classList.toggle('on',!!cfg.trashAutoClean);
+ $('#swRotation').classList.toggle('on',!!cfg.rotation);$('#swAuto').classList.toggle('on',!!cfg.autoScan);$('#autoRow').hidden=!(APP&&APP.setAutoScan);$('#swKeep').classList.toggle('on',!!cfg.keepResults);$('#swClean').classList.toggle('on',!!cfg.trashAutoClean);
  folderList($('#excludeList'),'excludes');folderList($('#preferList'),'preferDirs');
  $('#ruleOpts').replaceChildren(...RULES.map(r=>el('button',{className:'opt'+(cfg.keepRule===r?' on':''),onclick:run(async()=>{await saveSetting({keepRule:r});if(stateCache.groups)tell(t('ruleChanged'))})},
   el('span',{className:'dot'}),el('div',null,el('div',{textContent:t('r_'+r)}),el('div',{className:'dim',textContent:t('r_'+r+'Hint')})))))}
@@ -1446,6 +1598,8 @@ for(const b of document.querySelectorAll('#thSeg button'))b.onclick=run(()=>save
 for(const b of document.querySelectorAll('#thumbSeg button'))b.onclick=run(()=>saveSetting({thumb:b.dataset.v}));
 $('#swRotation').onclick=run(()=>saveSetting({rotation:!cfg.rotation}));$('#swKeep').onclick=run(()=>saveSetting({keepResults:!cfg.keepResults}));
 $('#swClean').onclick=run(()=>saveSetting({trashAutoClean:!cfg.trashAutoClean}));
+$('#swAuto').onclick=run(()=>saveSetting({autoScan:!cfg.autoScan}));
+$('#clearCache').onclick=run(async()=>{if(!await ask(t('askClearCache'),{ok:t('clearCache'),danger:true}))return;await api('/api/cache/clear',{});tell(t('cacheCleared'))});
 $('#addExclude').onclick=run(()=>addFolder('excludes'));$('#addPrefer').onclick=run(()=>addFolder('preferDirs'));
 $('#statsReset').onclick=run(async()=>{if(await ask(t('askResetStats'),{ok:t('reset'),danger:true})){await api('/api/stats/reset',{});await poll()}});
 for(const b of document.querySelectorAll('#upModel button'))b.onclick=()=>{upOpt.model=b.dataset.v;paintUpscale()};
@@ -1511,6 +1665,7 @@ def make_handler(app, token):
                 return self.send(204, b"", "image/x-icon")
             if not self.allowed(q):
                 return self.send(403, {"code": "badUrl"})
+            app.last_active = time.time()
             try:
                 p = url.path
                 if post:
@@ -1531,6 +1686,8 @@ def make_handler(app, token):
                         return self.send(200, app.set_settings({"lang": body.get("lang")}))
                     if p == "/api/settings":
                         return self.send(200, app.set_settings(body))
+                    if p == "/api/cache/clear":
+                        return self.send(200, app.clear_cache())
                     if p == "/api/stats/reset":
                         return self.send(200, app.reset_stats())
                     if p == "/api/upscale":
@@ -1598,13 +1755,14 @@ def make_handler(app, token):
     return Handler
 
 
-def start_server(db_path, version=None, port=0, workers=None):
+def start_server(db_path, version=None, port=0, workers=None, app=None):
     """在背景執行緒啟動網頁伺服器，回傳完整網址（Android app 使用）"""
-    global VERSION
+    global VERSION, _APP
     if version:
         VERSION = str(version)
     workers = workers or min(6, os.cpu_count() or 2)
-    app = App(db_path, max(1, workers))
+    app = app or _APP or App(db_path, max(1, workers))
+    _APP = app
     token = secrets.token_urlsafe(18)
     try:
         server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, token))
@@ -1641,9 +1799,57 @@ def main():
         print("\n已結束")
 
 
+def _java_thumbs():
+    try:
+        from java import jclass   # Chaquopy 提供
+        t = jclass("io.github.mac430.imgdedup.Thumbs")
+        return t if t.available() else None
+    except Exception:
+        return None
+
+
+def _android_setup(db_path, version):
+    global THUMBS, IS_ANDROID, VERSION, _APP
+    IS_ANDROID = True
+    if version:
+        VERSION = str(version)
+    if THUMBS is None:
+        THUMBS = _java_thumbs()
+    if _APP is None:
+        _APP = App(db_path, min(6, os.cpu_count() or 2))
+    return _APP
+
+
 def android_start(db_path, version):
     """給 App 外殼呼叫：只回傳網址字串"""
-    return start_server(db_path, version=version)[0]
+    app = _android_setup(db_path, version)
+    return start_server(db_path, version=version, app=app)[0]
+
+
+def android_background_scan(db_path, version):
+    """充電時的背景掃描（WorkManager 呼叫）。回傳 JSON 字串"""
+    app = _android_setup(db_path, version)
+    app.ready.wait(180)
+    cfg = app.settings()
+    root = cfg["lastRoot"]
+    if not cfg["autoScan"] or not root or not os.path.isdir(root):
+        return json.dumps({"skipped": "off"})
+    if time.time() - app.last_active < 600:
+        return json.dumps({"skipped": "inUse"})       # 有人正在用介面，不要打斷
+    try:
+        app.start_scan(root, cfg["threshold"])
+    except UserError as e:
+        return json.dumps({"skipped": e.code})
+    while app.scanning:
+        time.sleep(1)
+    with app.lock:
+        sug = sum(1 for g in app.groups.values() for f in g if f["kind"] in ("exact", "same"))
+        return json.dumps({"groups": len(app.groups), "suggested": sug, "message": app.message})
+
+
+def android_cancel_background():
+    if _APP is not None and _APP.scanning:
+        _APP.cancel.set()
 
 
 if __name__ == "__main__":

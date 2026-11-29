@@ -34,8 +34,6 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
-import com.chaquo.python.Python;
-import com.chaquo.python.android.AndroidPlatform;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -128,11 +126,8 @@ public class MainActivity extends ComponentActivity {
         try {
             synchronized (START_LOCK) {
                 if (serverUrl == null) {
-                    Upscaler.init(getApplicationContext());
-                    if (!Python.isStarted()) Python.start(new AndroidPlatform(getApplicationContext()));
-                    String db = new File(getFilesDir(), "imgdedup.db").getPath();
-                    serverUrl = Python.getInstance().getModule("imgdedup")
-                            .callAttr("android_start", db, Updater.versionName(this)).toString();
+                    serverUrl = PyBoot.module(this)
+                            .callAttr("android_start", PyBoot.dbPath(this), PyBoot.version(this)).toString();
                 }
             }
             runOnUiThread(() -> web.loadUrl(serverUrl));
@@ -307,6 +302,11 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void setLanguage(String lang) {
             Lang.set(MainActivity.this, lang);
+        }
+
+        @JavascriptInterface
+        public void setAutoScan(boolean on) {
+            ScanWorker.schedule(MainActivity.this, on);
         }
 
         @JavascriptInterface
