@@ -56,6 +56,8 @@ chaquopy {
 }
 
 dependencies {
+    // 統一 Kotlin 標準庫版本，避免 jdk7/jdk8 舊套件重複類別
+    implementation(platform("org.jetbrains.kotlin:kotlin-bom:1.8.22"))
     implementation("androidx.core:core:1.15.0")
     implementation("androidx.activity:activity:1.9.3")
 }
