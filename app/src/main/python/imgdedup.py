@@ -557,6 +557,14 @@ class App:
             return {"changed": changed}
 
 
+def _listable(path):
+    try:
+        with os.scandir(path):
+            return True
+    except OSError:
+        return False
+
+
 def list_dirs(path):
     if path == "::drives" and os.name == "nt":
         drives = [f"{c}:\\" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
@@ -565,12 +573,17 @@ def list_dirs(path):
         android = "/storage/emulated/0"
         path = android if os.access(android, os.R_OK) else os.path.expanduser("~")
     path = os.path.abspath(os.path.expanduser(path))
-    with os.scandir(path) as it:
-        dirs = sorted((e for e in it if e.is_dir() and not e.name.startswith(".") and e.name != TRASH),
-                      key=lambda e: e.name.lower())
+    try:
+        with os.scandir(path) as it:
+            dirs = sorted((e for e in it if e.is_dir() and not e.name.startswith(".") and e.name != TRASH),
+                          key=lambda e: e.name.lower())
+    except OSError:
+        raise UserError("cannotOpen")
     parent = os.path.dirname(path)
     if parent == path:
         parent = "::drives" if os.name == "nt" else None
+    elif not _listable(parent):
+        parent = None      # 例如 Android 的 /storage/emulated 不允許讀取，就不顯示「上一層」
     return {"path": path, "parent": parent, "dirs": [{"name": e.name, "path": e.path} for e in dirs]}
 
 
@@ -692,7 +705,7 @@ const I18N={
  ue_network:'無法連線，請檢查網路',ue_timeout:'連線逾時，請稍後再試',ue_noRelease:'目前還沒有發布任何版本',ue_http:'伺服器回應錯誤（{d}）',ue_notThisApp:'下載的檔案不是這個 App 的安裝檔',
  ue_notNewer:'下載的版本沒有比較新',ue_redirect:'下載網址異常',ue_storage:'無法寫入暫存檔',ue_unknown:'發生未知錯誤（{d}）',
  e_noFolder:'找不到這個資料夾',e_isTrash:'不能掃描回收區',e_busy:'正在掃描中，請稍候',e_trashLink:'回收區是捷徑，為安全起見停止操作',e_modified:'掃描後檔案已被修改，請重新掃描',
- e_notReady:'請先選擇資料夾並等掃描完成',e_badUrl:'網址不正確，請重新開啟 App',e_notFound:'找不到項目，請重新掃描',e_badName:'檔名編碼異常，請先重新命名',e_generic:'發生錯誤：{detail}',e_net:'無法連線到程式核心，請重新開啟 App'},
+ e_notReady:'請先選擇資料夾並等掃描完成',e_badUrl:'網址不正確，請重新開啟 App',e_notFound:'找不到項目，請重新掃描',e_badName:'檔名編碼異常，請先重新命名',e_cannotOpen:'沒有權限打開這個資料夾',e_generic:'發生錯誤：{detail}',e_net:'無法連線到程式核心，請重新開啟 App'},
 'zh-Hans':{appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
  folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
  k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',lg_keep:'画质最好的一张',lg_safe:'可放心删',lg_check:'请自己确认',
@@ -713,7 +726,7 @@ const I18N={
  ue_network:'无法连接，请检查网络',ue_timeout:'连接超时，请稍后再试',ue_noRelease:'目前还没有发布任何版本',ue_http:'服务器返回错误（{d}）',ue_notThisApp:'下载的文件不是本 App 的安装包',
  ue_notNewer:'下载的版本并不更新',ue_redirect:'下载地址异常',ue_storage:'无法写入临时文件',ue_unknown:'发生未知错误（{d}）',
  e_noFolder:'找不到这个文件夹',e_isTrash:'不能扫描回收区',e_busy:'正在扫描中，请稍候',e_trashLink:'回收区是快捷方式，为安全起见停止操作',e_modified:'扫描后文件已被修改，请重新扫描',
- e_notReady:'请先选择文件夹并等扫描完成',e_badUrl:'网址不正确，请重新打开 App',e_notFound:'找不到项目，请重新扫描',e_badName:'文件名编码异常，请先重命名',e_generic:'发生错误：{detail}',e_net:'无法连接到程序核心，请重新打开 App'},
+ e_notReady:'请先选择文件夹并等扫描完成',e_badUrl:'网址不正确，请重新打开 App',e_notFound:'找不到项目，请重新扫描',e_badName:'文件名编码异常，请先重命名',e_cannotOpen:'没有权限打开这个文件夹',e_generic:'发生错误：{detail}',e_net:'无法连接到程序核心，请重新打开 App'},
 'en':{appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
  folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
  k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',lg_keep:'best quality',lg_safe:'safe to delete',lg_check:'check yourself',
@@ -734,7 +747,7 @@ const I18N={
  ue_network:'No connection, please check your network',ue_timeout:'Connection timed out, please try again later',ue_noRelease:'No version has been released yet',ue_http:'Server error ({d})',ue_notThisApp:'The downloaded file is not an installer for this app',
  ue_notNewer:'The downloaded version is not newer',ue_redirect:'Unexpected download address',ue_storage:'Could not write the temporary file',ue_unknown:'Unknown error ({d})',
  e_noFolder:'Folder not found',e_isTrash:'The trash folder cannot be scanned',e_busy:'A scan is running, please wait',e_trashLink:'The trash folder is a link; stopped for safety',e_modified:'The file changed after scanning; please scan again',
- e_notReady:'Choose a folder and wait for the scan to finish first',e_badUrl:'Invalid address, please reopen the app',e_notFound:'Item not found, please scan again',e_badName:'Invalid file name encoding; please rename the file',e_generic:'Error: {detail}',e_net:'Cannot reach the app core, please reopen the app'}};
+ e_notReady:'Choose a folder and wait for the scan to finish first',e_badUrl:'Invalid address, please reopen the app',e_notFound:'Item not found, please scan again',e_badName:'Invalid file name encoding; please rename the file',e_cannotOpen:'No permission to open this folder',e_generic:'Error: {detail}',e_net:'Cannot reach the app core, please reopen the app'}};
 const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelector(s),PER=20,APP=window.ImgdedupApp||null;
 const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar'};
 let L='zh-Hant',langLoaded=false,sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,stateCache={},lastUpd=null,chipData=[];
