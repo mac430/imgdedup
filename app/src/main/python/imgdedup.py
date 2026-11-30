@@ -1401,7 +1401,7 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 .empty{text-align:center;color:var(--dim);padding:28px 8px}
 [hidden]{display:none!important}
 </style></head><body>
-<header><button class="icon" id="back" hidden>←</button><h1 id="title"></h1><button class="icon" id="gear">⚙︎</button></header>
+<header><button class="icon" id="back" hidden>←</button><h1 id="title"></h1><button class="icon" id="info" hidden aria-label="info">ⓘ︎</button><button class="icon" id="gear">⚙︎</button></header>
 <main>
 <section id="home">
 <div class="card" id="perm" hidden><b data-t="permTitle"></b>
@@ -1443,7 +1443,10 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 <div class="card"><h3 data-t="dataTitle"></h3>
 <div class="set"><div class="txt"><div data-t="keepResults"></div><div class="dim" data-t="keepResultsHint"></div></div><button class="switch" id="swKeep"></button></div>
 <div class="set"><div class="txt"><div data-t="autoClean"></div><div class="dim" data-t="autoCleanHint"></div></div><button class="switch" id="swClean"></button></div></div>
-<div class="card"><h3 data-t="about"></h3>
+</section>
+
+<section id="about" hidden>
+<div class="card"><h3 data-t="appName"></h3>
 <div class="set"><div class="txt"><div data-t="version"></div></div><b id="ver">—</b></div>
 <div class="row" style="margin-top:4px"><button id="upd" class="primary" data-t="checkUpdate"></button><button id="inst" class="primary" hidden data-t="install"></button></div>
 <div class="dim" id="updMsg" style="margin-top:8px;white-space:pre-line"></div><progress id="updProg" hidden max="100" value="0" style="margin-top:8px"></progress></div>
@@ -1618,8 +1621,9 @@ function segPaint(box,val){for(const b of box.querySelectorAll('button'))b.class
 function fmtDate(sec){try{return new Date(sec*1000).toLocaleString(L==='en'?'en':L==='zh-Hans'?'zh-CN':'zh-TW',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}catch(e){return ''}}
 // ── 頁面切換 ──
 let current='home';
-function show(name){current=name;for(const s of ['home','settings','upscale'])$('#'+s).hidden=s!==name;$('#gear').hidden=name!=='home';$('#back').hidden=name==='home';
- $('#title').textContent=name==='home'?t('appName'):name==='settings'?t('settings'):t('upTitle');
+function show(name){current=name;for(const s of ['home','settings','upscale','about'])$('#'+s).hidden=s!==name;$('#gear').hidden=name!=='home';$('#back').hidden=name==='home';
+ $('#info').hidden=name!=='settings';
+ $('#title').textContent=name==='home'?t('appName'):name==='settings'?t('settings'):name==='about'?t('about'):t('upTitle');
  $('#bar').hidden=name!=='home'||!stateCache.groups||stateCache.scanning;scrollTo(0,0);if(name==='settings')paintSettings();if(name==='upscale')paintUpscale()}
 // ── 語言 ──
 function applyLang(){document.documentElement.lang=L;for(const e of document.querySelectorAll('[data-t]'))e.textContent=t(e.dataset.t);
@@ -1734,11 +1738,11 @@ async function handleShare(path){if(!path)return;show('home');const root=$('#pat
 window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='resume'){checkPerm();run(poll)()}if(name==='share')run(handleShare)(d&&d.path)};
 window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#fp').hidden){closeFp(null);return true}
  if(!$('#view').hidden){if(view&&view.slide){view.slide=false;paintView();return true}$('#view').hidden=true;return true}
- if(current!=='home'){show('home');return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
+ if(current!=='home'){show(current==='about'?'settings':'home');return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
 // ── 按鈕 ──
 $('#dlgYes').onclick=()=>closeDlg(true);$('#dlgNo').onclick=()=>closeDlg(false);
 $('#fpYes').onclick=()=>closeFp(fpPath);$('#fpNo').onclick=()=>closeFp(null);
-$('#gear').onclick=()=>show('settings');$('#back').onclick=()=>show('home');
+$('#gear').onclick=()=>show('settings');$('#info').onclick=()=>show('about');$('#back').onclick=()=>show(current==='about'?'settings':'home');
 for(const b of document.querySelectorAll('#langs button'))b.onclick=run(()=>setLang(b.dataset.lang));
 for(const b of document.querySelectorAll('#thSeg button'))b.onclick=run(()=>saveSetting({threshold:+b.dataset.v}));
 for(const b of document.querySelectorAll('#thumbSeg button'))b.onclick=run(()=>saveSetting({thumb:b.dataset.v}));
