@@ -1,5 +1,6 @@
 # 超解析度模型（MIT）與 SHA-256，建置時下載
 # realcugan: https://github.com/nihui/realcugan-ncnn-vulkan  models/models-se
+# lpips:     https://huggingface.co/deepghs/imgutils-models  lpips/（deepghs/imgutils，MIT）
 # waifu2x:   https://github.com/nihui/waifu2x-ncnn-vulkan  models/models-cunet
 91c72c136e7ff8556323d4449c5ceeff22d9829bf8463a01137cadb8d59b84a0  realcugan/up2x-conservative.bin
 4b3b5c5710ad1d00503c8243417aa75f13fe497723e8b4952e8b1abfc08f9b84  realcugan/up2x-conservative.param
@@ -17,3 +18,5 @@ f42c18610fecb14a40f75cca9b9276a6889689d5937a4f75f0c2b21bde7e49ed  waifu2x/noise3
 ccc3b2f1c9fad829ecdda40cac8dc853fcddf14917170efba888b256fbf9074a  waifu2x/noise3_scale2.0x_model.param
 d82ed30207fd07e1c16726a9ca838ce44e6e25a105b0278c7ca681516ee0e18e  waifu2x/scale2.0x_model.bin
 ccc3b2f1c9fad829ecdda40cac8dc853fcddf14917170efba888b256fbf9074a  waifu2x/scale2.0x_model.param
+fc131a6c6525e6f74e0cf8577046449312920e18d73f377900cd485dfe260051  lpips/lpips_feature.onnx
+48372f400d1821eb8f39b49902c374b69a3a91ec5fd49e0401d666be1871c261  lpips/lpips_diff.onnx

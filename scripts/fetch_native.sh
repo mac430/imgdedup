@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 下載超解析度需要的 ncnn 預編譯檔與模型（建置前執行）
+# 下載超解析度需要的 ncnn 預編譯檔與模型、AI 差分模型（建置前執行）
 set -euo pipefail
 NCNN_VER=20261020
 cd "$(dirname "$0")/.."
@@ -16,10 +16,11 @@ fi
 ls "$NCNN_DIR/arm64-v8a/lib/cmake/ncnn"
 
 M=app/src/main/assets/models
-mkdir -p "$M/realcugan" "$M/waifu2x"
+mkdir -p "$M/realcugan" "$M/waifu2x" "$M/lpips"
 grep -v '^#' scripts/models.sha256 | while read -r sum file; do
   case "$file" in
     realcugan/*) url="https://raw.githubusercontent.com/nihui/realcugan-ncnn-vulkan/master/models/models-se/${file#realcugan/}" ;;
+    lpips/*)     url="https://huggingface.co/deepghs/imgutils-models/resolve/main/$file" ;;
     waifu2x/*)   url="https://raw.githubusercontent.com/nihui/waifu2x-ncnn-vulkan/master/models/models-cunet/${file#waifu2x/}" ;;
   esac
   [ -f "$M/$file" ] || curl -fsSL -o "$M/$file" "$url"

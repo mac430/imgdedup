@@ -74,4 +74,5 @@ dependencies {
     implementation("androidx.core:core:1.15.0")
     implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.work:work-runtime:2.10.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }

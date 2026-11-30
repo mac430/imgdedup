@@ -13,6 +13,7 @@
 - **重複／相似比對**：完全相同、同圖低畫質、差分、整體相似、旋轉／鏡像
 - **比對檢視**：切換對照圖，或兩張疊在一起用滑桿比對
 - **回收區**：刪除只會移到掃描資料夾內的 `_dedup_trash`，可全部還原；可設定 30 天後自動清空
+- **AI 判斷差分**：用動漫 LPIPS 模型找出像素比對漏掉的差分（換表情、換姿勢、加字）；可在設定關閉
 - **超解析度**：Real-CUGAN／waifu2x，2× 或 4×，結果另存新檔（只有 Android 版）
 - **分享進來找相似**：在相簿選一張圖分享給本 App
 - **設定**：語言（繁中／簡中／英文）、縮圖大小、排除資料夾、保留規則與優先資料夾、保留掃描結果、清理統計
@@ -22,12 +23,13 @@
 1. SHA-256：完全相同的檔案
 2. 感知雜湊（pHash，含 8 個旋轉／鏡像方向）：快速找候選
 3. 分區像素比對：分成「同圖低畫質」「差分／局部不同」「整體相似」
+4. AI 判斷差分（可關閉）：指紋差距稍大、長寬比相同的圖，每張再挑最接近的 3 張交給 AI；差異值 < 0.45 歸為差分。結果依 SHA 快取，重新掃描不必重算。AI 不判斷裁切過的圖
 
 只有「完全相同」和「同圖低畫質」會被「勾選建議項」自動勾選。
 
 ## 電腦 / Termux 直接執行
 
-核心程式是單一檔案 [`app/src/main/python/imgdedup.py`](app/src/main/python/imgdedup.py)，需要 Python 3.9+、Pillow、numpy（超解析度只有 Android 版有）：
+核心程式是單一檔案 [`app/src/main/python/imgdedup.py`](app/src/main/python/imgdedup.py)，需要 Python 3.9+、Pillow、numpy（超解析度只有 Android 版有）。想用 AI 判斷差分，另外 `pip install onnxruntime`，並把兩個模型放在 `models/lpips/`（或用環境變數 `IMGDEDUP_LPIPS` 指定資料夾）：
 
 ```
 python imgdedup.py

@@ -82,6 +82,38 @@ def check_dir_cache(root, db):
         os.scandir = real
 
 
+class FakeAi:
+    """假的 AI：只有 b.png 與 b_pose.png 判為同一組差分"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def distance(self, a, b):
+        self.calls += 1
+        names = {os.path.basename(a["path"]), os.path.basename(b["path"])}
+        return 0.2 if names == {"b.png", "b_pose.png"} else 0.9
+
+
+def check_ai(root, db):
+    b = Image.open(os.path.join(root, "b.png")).convert("RGB")
+    ImageDraw.Draw(b).rectangle([100, 100, 600, 500], fill=(30, 200, 90))   # 指紋差 18：像素比對抓不到
+    b.save(os.path.join(root, "b_pose.png"))
+    try:
+        files, _ = m.collect(root, db, lambda *a: None, threading.Event(), 2)
+        check(m.build_groups(files, 10, set(), workers=2))                      # 沒有 AI：結果不變
+        fake = FakeAi()
+        groups = m.build_groups(files, 10, set(), workers=2, ai=m.PairCache(fake, db))
+        kinds = {os.path.basename(f["rel"]): f["kind"] for g in groups for f in g}
+        assert kinds.get("b_pose.png") == "variant" and kinds.get("b.png") == "keep", kinds
+        assert kinds["a_half.jpg"] == "same" and kinds["a_variant.png"] == "variant", kinds
+        assert fake.calls > 0
+        again = FakeAi()
+        m.build_groups(files, 10, set(), workers=2, ai=m.PairCache(again, db))
+        assert again.calls == 0, again.calls                                    # 第二次全部用快取
+    finally:
+        os.remove(os.path.join(root, "b_pose.png"))
+
+
 def main():
     tmp = tempfile.mkdtemp()
     try:
@@ -101,6 +133,7 @@ def main():
         finally:
             m.popcount = saved
         check_dir_cache(root, os.path.join(tmp, "c.db"))
+        check_ai(root, os.path.join(tmp, "d.db"))
         print("全部測試通過")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

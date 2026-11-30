@@ -85,12 +85,21 @@ MAX_UPSCALE_PIXELS = 36_000_000
 DEFAULT_SETTINGS = {
     "lang": None, "threshold": 10, "keepResults": True, "excludes": [], "keepRule": "resolution",
     "preferDirs": [], "trashAutoClean": True, "thumb": "m", "rotation": True, "trashRoots": [],
-    "autoScan": False, "lastRoot": None,
+    "autoScan": False, "lastRoot": None, "aiDiff": True,
 }
 THUMB_SIZE = 512       # 向系統要的縮圖大小（Android 相簿已產生的縮圖）
 THUMBS = None          # Android 版：Java 的 Thumbs 類別；電腦／Termux 版為 None
 _APP = None            # 同一個程序只有一個 App（前景介面與背景掃描共用）
 IS_ANDROID = False
+
+# ── AI 判斷差分（deepghs/imgutils 的動漫 LPIPS 模型，MIT）──
+# 上游建議：差異值 < 0.45 代表同一組差分（已用上游範例重現相同數值）。
+# 實測：這個模型對小範圍修改不敏感（0.001~0.008），縮小的低畫質版反而有 0.1~0.3，
+# 所以「同一張 vs 差分」仍交給像素比對；AI 只用來找像素比對漏掉的差分
+AI_DIFF_MAX = 0.45
+AI_EXTRA_HAMMING = 14  # 開啟 AI 時，指紋差距再放寬這麼多，讓 AI 檢查像素比對看不到的差分
+AI_EXTRA_TOPK = 3      # 放寬範圍內每張圖只看最接近的幾張，手機上才跑得動
+LPIPS_SIZE = 400
 STAT_KEYS = ("scans", "scanned", "trashed", "trashedBytes", "deleted", "deletedBytes", "restored", "upscaled")
 TRASH_DAYS = 30
 
@@ -250,9 +259,105 @@ def open_db(path):
     db.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS results(k TEXT PRIMARY KEY, v TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime INT, data TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS ai_pairs(a TEXT, b TEXT, d REAL, PRIMARY KEY(a, b))")
     if "ph8" not in [r[1] for r in db.execute("PRAGMA table_info(files)")]:
         db.execute("ALTER TABLE files ADD COLUMN ph8 TEXT")
     return db
+
+
+def lpips_input(path):
+    """LPIPS 的輸入：400×400、雙線性縮放、白底 RGB（跟 imgutils 的前處理相同）"""
+    img = load_rgb(path, LPIPS_SIZE)[0]
+    return img.resize((LPIPS_SIZE, LPIPS_SIZE), Image.BILINEAR).tobytes()
+
+
+class OrtLpips:
+    """電腦版：有安裝 onnxruntime 而且找得到模型檔時使用"""
+
+    def __init__(self, folder):
+        import onnxruntime as ort
+        opt = ort.SessionOptions()
+        opt.log_severity_level = 3
+        self.feat = ort.InferenceSession(os.path.join(folder, "lpips_feature.onnx"), opt)
+        self.diff = ort.InferenceSession(os.path.join(folder, "lpips_diff.onnx"), opt)
+        self.cache, self.lock = OrderedDict(), threading.Lock()
+
+    def _features(self, path):
+        with self.lock:
+            if path in self.cache:
+                self.cache.move_to_end(path)
+                return self.cache[path]
+        x = np.frombuffer(lpips_input(path), np.uint8).reshape(LPIPS_SIZE, LPIPS_SIZE, 3)
+        x = (x.transpose(2, 0, 1)[None] / 255.0).astype(np.float32)
+        feats = self.feat.run([f"feat_{i}" for i in range(5)], {"input": x})
+        with self.lock:
+            self.cache[path] = feats
+            while len(self.cache) > 8:
+                self.cache.popitem(last=False)
+        return feats
+
+    def distance(self, a, b):
+        fa, fb = self._features(a["path"]), self._features(b["path"])
+        out = self.diff.run(["output"], {**{f"feat_x_{i}": fa[i] for i in range(5)},
+                                         **{f"feat_y_{i}": fb[i] for i in range(5)}})[0]
+        return float(np.asarray(out).ravel()[0])
+
+
+class JavaLpips:
+    """Android 版：由 Java 的 ONNX Runtime 執行，特徵快取在 Java 端"""
+
+    def __init__(self, cls):
+        self.cls = cls
+
+    def distance(self, a, b):
+        def rgb(path):            # Java 端已有特徵就不用再解碼圖片
+            return None if self.cls.cached(path) else lpips_input(path)
+        d = self.cls.distance(a["path"], rgb(a["path"]), b["path"], rgb(b["path"]))
+        return None if d < 0 else float(d)
+
+
+class PairCache:
+    """AI 差異值依兩張圖的 SHA 存進資料庫，重新掃描時不用再算"""
+
+    def __init__(self, inner, db_path):
+        self.inner, self.db_path, self.new, self.lock = inner, db_path, {}, threading.Lock()
+        db = open_db(db_path)
+        self.known = {(a, b): d for a, b, d in db.execute("SELECT a,b,d FROM ai_pairs")}
+        db.close()
+
+    def distance(self, a, b):
+        key = tuple(sorted((a["sha"], b["sha"])))
+        with self.lock:
+            if key in self.known:
+                return self.known[key]
+        d = self.inner.distance(a, b)
+        if d is not None:
+            with self.lock:
+                self.known[key] = self.new[key] = d
+        return d
+
+    def flush(self):
+        with self.lock:
+            rows, self.new = [(*k, d) for k, d in self.new.items()], {}
+        if rows:
+            db = open_db(self.db_path)
+            db.executemany("INSERT OR REPLACE INTO ai_pairs(a,b,d) VALUES(?,?,?)", rows)
+            db.commit()
+            db.close()
+
+
+def load_ai():
+    try:
+        from java import jclass   # Chaquopy
+        cls = jclass("io.github.mac430.imgdedup.Lpips")
+        return JavaLpips(cls) if cls.available() else None
+    except Exception:
+        pass
+    folder = os.environ.get("IMGDEDUP_LPIPS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "lpips")
+    try:
+        return OrtLpips(folder) if os.path.isfile(os.path.join(folder, "lpips_diff.onnx")) else None
+    except Exception:
+        return None
 
 
 def is_under(path, folders):
@@ -443,7 +548,7 @@ def quality_key(f, rule="resolution", prefer=()):
 
 
 def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=4,
-                 keep=("resolution", ()), rotation=True):
+                 keep=("resolution", ()), rotation=True, ai=None):
     rule, prefer = keep[0], [os.path.realpath(d) for d in keep[1]]
     by_sha = {}
     for f in sorted(files, key=lambda f: quality_key(f, rule, prefer)):
@@ -474,15 +579,33 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
         if t:
             sa = np.ascontiguousarray(orient(sa, t))
         ha = int((a.get("ph8") or a["phash"] * 8)[t * 16:(t + 1) * 16], 16)
-        kind = compare(sa, sb, bin(ha ^ int(b["phash"], 16)).count("1"))
-        if kind and t:
-            return "rotated"      # 旋轉或鏡像過，請使用者自己確認
+        hamming = bin(ha ^ int(b["phash"], 16)).count("1")
+        if hamming > user_threshold:      # 放寬範圍的候選只交給 AI 判斷
+            if ai is None or t:
+                return None
+            kind = None
+        else:
+            kind = compare(sa, sb, hamming)
+            if kind and t:
+                return "rotated"      # 旋轉或鏡像過，請使用者自己確認
+        if ai is not None and not t and kind in (None, "similar"):
+            try:
+                d = ai.distance(a, b)
+            except Exception:
+                d = None
+            if d is not None and d <= AI_DIFF_MAX:
+                kind = "variant"              # AI 找到像素比對漏掉的差分
+        if kind is None:
+            return None
         if kind == "same" and a["alpha"] != b["alpha"]:
             return "variant"      # 一張去背、一張有底色，不建議自動刪
         return kind
 
     # 先分批用矩陣運算找出每張圖的候選（比一張一張比快十倍以上）
+    user_threshold = threshold
     n = len(elig)
+    if ai is not None:
+        ratio = np.array([f["w"] / max(1, f["h"]) for f in elig])
     cand = [None] * n
     chunk = max(1, min(256, 2_000_000 // max(n, 1)))
     for s0 in range(0, n, chunk):
@@ -499,9 +622,20 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
                 tbest[better] = t
         else:
             dmin, tbest = popcount(hashes[s0:e0, None] ^ hashes[None, :]), None
+        if ai is not None:   # 放寬範圍只看正常方向、長寬比一樣、最接近的幾張
+            d0 = popcount(hashes[s0:e0, None] ^ hashes[None, :]) if rotation else dmin
+            wide = (d0 > threshold) & (d0 <= threshold + AI_EXTRA_HAMMING) & \
+                   (np.abs(ratio[s0:e0, None] / ratio[None, :] - 1) <= ASPECT_TOL)
         for r in range(e0 - s0):
             idx = np.nonzero(dmin[r] <= threshold)[0]
-            cand[s0 + r] = (idx, tbest[r, idx] if rotation else np.zeros(len(idx), dtype=np.int64))
+            ts = tbest[r, idx] if rotation else np.zeros(len(idx), dtype=np.int64)
+            if ai is not None:
+                ext = np.nonzero(wide[r])[0]
+                ext = ext[~np.isin(ext, idx)]
+                if len(ext) > AI_EXTRA_TOPK:
+                    ext = ext[np.argsort(d0[r, ext], kind="stable")[:AI_EXTRA_TOPK]]
+                idx, ts = np.concatenate([idx, ext]), np.concatenate([ts, np.zeros(len(ext), dtype=ts.dtype)])
+            cand[s0 + r] = (idx, ts)
         if progress:
             progress("compare", e0 // 2, n)
 
@@ -557,6 +691,8 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
             out += [{**c, "kind": "exact", "ref": f["path"]} for c in by_sha[f["sha"]][1:]]
         groups.append(out)
     groups.sort(key=lambda g: -sum(f["size"] for f in g if f["kind"] in ("exact", "same")))
+    if hasattr(ai, "flush"):
+        ai.flush()
     return groups
 
 
@@ -589,6 +725,7 @@ class App:
         self.job = None            # 超解析度工作狀態
         self.job_cancel = threading.Event()
         self.ready = threading.Event()
+        self._ai = False           # 尚未載入；None 表示這個環境沒有 AI 模型
         self.last_active = 0.0     # 最後一次有人操作介面的時間（背景掃描會避開）
         open_db(db_path).close()
         threading.Thread(target=self._startup, daemon=True).start()
@@ -639,6 +776,7 @@ class App:
             "thumb": lambda v: v in ("s", "m", "l"),
             "rotation": lambda v: isinstance(v, bool),
             "autoScan": lambda v: isinstance(v, bool),
+            "aiDiff": lambda v: isinstance(v, bool),
         }
         for k, v in patch.items():
             if k not in checks or not checks[k](v):
@@ -692,9 +830,16 @@ class App:
         db.close()
         return rows
 
+    def get_ai(self):
+        if self._ai is False:
+            ai = load_ai()
+            self._ai = PairCache(ai, self.db_path) if ai else None
+        return self._ai
+
     def _group_opts(self):
         cfg = self.settings()
-        return {"keep": (cfg["keepRule"], cfg["preferDirs"]), "rotation": cfg["rotation"]}
+        return {"keep": (cfg["keepRule"], cfg["preferDirs"]), "rotation": cfg["rotation"],
+                "ai": self.get_ai() if cfg["aiDiff"] else None}
 
     def add_group(self, files):
         ids = {}
@@ -822,7 +967,7 @@ class App:
                     "suggestedBytes": sum(f["size"] for f in sug),
                     "errors": self.errors[:30], "errorCount": len(self.errors),
                     "trash": len(self.read_manifest()), "canUpscale": self.upscaler is not None,
-                    "android": IS_ANDROID,
+                    "android": IS_ANDROID, "canAi": self.get_ai() is not None,
                     "gpu": bool(self.upscaler and self.upscaler.gpu()), "job": job}
 
     # ── 回收區 ──
@@ -1287,6 +1432,7 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 <div class="seg" id="thumbSeg"><button data-v="s" data-t="thumbS"></button><button data-v="m" data-t="thumbM"></button><button data-v="l" data-t="thumbL"></button></div></div>
 <div class="card"><h3 data-t="scanSettings"></h3>
 <div class="set"><div class="txt"><div data-t="rotation"></div><div class="dim" data-t="rotationHint"></div></div><button class="switch" id="swRotation"></button></div>
+<div class="set" id="aiRow" hidden><div class="txt"><div data-t="aiDiff"></div><div class="dim" data-t="aiDiffHint"></div></div><button class="switch" id="swAi"></button></div>
 <div class="set" id="autoRow" hidden><div class="txt"><div data-t="autoScan"></div><div class="dim" data-t="autoScanHint"></div></div><button class="switch" id="swAuto"></button></div>
 <div class="set" style="display:block"><div class="row"><div class="txt" style="flex:1"><div data-t="excludes"></div><div class="dim" data-t="excludesHint"></div></div><button class="small" id="addExclude" data-t="add"></button></div>
 <div class="folders" id="excludeList"></div></div>
@@ -1367,7 +1513,7 @@ const I18N={
  upTitle:'超解析度',upIntro:'放大並修復低畫質圖片。結果另存成新檔（檔名加上模型與倍率），原圖不會被修改。',upModel:'模型',upScale:'倍率',upDenoise:'去噪',
  um_realcugan:'動漫圖效果通常較好（建議）',um_waifu2x:'較保守，線條較柔和',dnOff:'關',dnLow:'低',dnHigh:'高',
  upGpu:'使用手機 GPU 加速',upCpu:'這台裝置無法使用 GPU，會用 CPU 處理（較慢）',upCount:'已選 {n} / {t} 張',selectAll:'全選',upStart:'開始放大',
- upRunning:'處理中… {d} / {t}',upDone:'完成：成功 {ok} 張，失敗 {f} 張',upNone:'請至少選一張圖片',upOk:'✔ {name} → {out}',ph_hash:'比對檔案內容',autoScan:'充電時自動在背景掃描',autoScanHint:'只在充電且電量充足時執行，最多每 6 小時一次，掃描上次選的資料夾；下次打開 App 就能直接看到結果',cacheTitle:'掃描快取',cacheHint:'結果怪怪的（例如檔案改過卻沒重新分析）時可以清除；下次掃描會重新分析全部圖片',clearCache:'清除',askClearCache:'清除掃描快取？\n下次掃描會重新分析所有圖片，需要比較久。',cacheCleared:'已清除掃描快取'},
+ upRunning:'處理中… {d} / {t}',upDone:'完成：成功 {ok} 張，失敗 {f} 張',upNone:'請至少選一張圖片',upOk:'✔ {name} → {out}',ph_hash:'比對檔案內容',aiDiff:'AI 判斷差分',aiDiffHint:'用動漫專用的 AI 模型，找出像素比對漏掉的差分（換表情、換姿勢、加字）；第一次掃描會比較慢，裁切過的圖不會判斷',autoScan:'充電時自動在背景掃描',autoScanHint:'只在充電且電量充足時執行，最多每 6 小時一次，掃描上次選的資料夾；下次打開 App 就能直接看到結果',cacheTitle:'掃描快取',cacheHint:'結果怪怪的（例如檔案改過卻沒重新分析）時可以清除；下次掃描會重新分析全部圖片',clearCache:'清除',askClearCache:'清除掃描快取？\n下次掃描會重新分析所有圖片，需要比較久。',cacheCleared:'已清除掃描快取'},
 'zh-Hans':{appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
  folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
  th_6:'只列出几乎一模一样的图片，最不容易误判',th_10:'推荐设置：重复、低画质版与明显的差分都会列出',th_14:'连构图相近的图片也列出，需要自己多检查',
@@ -1407,7 +1553,7 @@ const I18N={
  upTitle:'超分辨率',upIntro:'放大并修复低画质图片。结果另存为新文件（文件名加上模型与倍率），原图不会被修改。',upModel:'模型',upScale:'倍率',upDenoise:'降噪',
  um_realcugan:'动漫图效果通常较好（推荐）',um_waifu2x:'较保守，线条较柔和',dnOff:'关',dnLow:'低',dnHigh:'高',
  upGpu:'使用手机 GPU 加速',upCpu:'这台设备无法使用 GPU，会用 CPU 处理（较慢）',upCount:'已选 {n} / {t} 张',selectAll:'全选',upStart:'开始放大',
- upRunning:'处理中… {d} / {t}',upDone:'完成：成功 {ok} 张，失败 {f} 张',upNone:'请至少选一张图片',upOk:'✔ {name} → {out}',ph_hash:'比对文件内容',autoScan:'充电时自动在后台扫描',autoScanHint:'只在充电且电量充足时执行，最多每 6 小时一次，扫描上次选的文件夹；下次打开 App 就能直接看到结果',cacheTitle:'扫描缓存',cacheHint:'结果不对劲（例如文件改过却没重新分析）时可以清除；下次扫描会重新分析全部图片',clearCache:'清除',askClearCache:'清除扫描缓存？\n下次扫描会重新分析所有图片，需要比较久。',cacheCleared:'已清除扫描缓存'},
+ upRunning:'处理中… {d} / {t}',upDone:'完成：成功 {ok} 张，失败 {f} 张',upNone:'请至少选一张图片',upOk:'✔ {name} → {out}',ph_hash:'比对文件内容',aiDiff:'AI 判断差分',aiDiffHint:'用动漫专用的 AI 模型，找出像素比对漏掉的差分（换表情、换姿势、加字）；第一次扫描会比较慢，裁切过的图不会判断',autoScan:'充电时自动在后台扫描',autoScanHint:'只在充电且电量充足时执行，最多每 6 小时一次，扫描上次选的文件夹；下次打开 App 就能直接看到结果',cacheTitle:'扫描缓存',cacheHint:'结果不对劲（例如文件改过却没重新分析）时可以清除；下次扫描会重新分析全部图片',clearCache:'清除',askClearCache:'清除扫描缓存？\n下次扫描会重新分析所有图片，需要比较久。',cacheCleared:'已清除扫描缓存'},
 'en':{appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
  folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
  th_6:'Only near-identical images; fewest false matches',th_10:'Recommended: duplicates, lower-quality copies and clear variants',th_14:'Also lists images with similar composition; review carefully',
@@ -1447,7 +1593,7 @@ const I18N={
  upTitle:'Super-resolution',upIntro:'Upscale and clean up low-quality images. Results are saved as new files (model and scale added to the name); originals are not changed.',upModel:'Model',upScale:'Scale',upDenoise:'Denoise',
  um_realcugan:'Usually better for anime art (recommended)',um_waifu2x:'More conservative, softer lines',dnOff:'Off',dnLow:'Low',dnHigh:'High',
  upGpu:'Using the phone GPU',upCpu:'GPU not available on this device; using the CPU (slower)',upCount:'{n} / {t} selected',selectAll:'Select all',upStart:'Start',
- upRunning:'Working… {d} / {t}',upDone:'Done: {ok} succeeded, {f} failed',upNone:'Please select at least one image',upOk:'✔ {name} → {out}',ph_hash:'Comparing file contents',autoScan:'Scan in the background while charging',autoScanHint:'Runs only while charging with enough battery, at most every 6 hours, on the last scanned folder; results are ready the next time you open the app',cacheTitle:'Scan cache',cacheHint:'Clear it if results look wrong (e.g. an edited file was not re-analyzed); the next scan re-analyzes every image',clearCache:'Clear',askClearCache:'Clear the scan cache?\nThe next scan will re-analyze every image and take longer.',cacheCleared:'Scan cache cleared'}};
+ upRunning:'Working… {d} / {t}',upDone:'Done: {ok} succeeded, {f} failed',upNone:'Please select at least one image',upOk:'✔ {name} → {out}',ph_hash:'Comparing file contents',aiDiff:'AI variant check',aiDiffHint:'An anime-specific AI model finds variants that pixel comparison misses (new expression, pose or text). The first scan is slower; cropped images are not detected.',autoScan:'Scan in the background while charging',autoScanHint:'Runs only while charging with enough battery, at most every 6 hours, on the last scanned folder; results are ready the next time you open the app',cacheTitle:'Scan cache',cacheHint:'Clear it if results look wrong (e.g. an edited file was not re-analyzed); the next scan re-analyzes every image',clearCache:'Clear',askClearCache:'Clear the scan cache?\nThe next scan will re-analyze every image and take longer.',cacheCleared:'Scan cache cleared'}};
 const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelector(s),PER=20,APP=window.ImgdedupApp||null;
 const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar',rotated:'k_rotated'};
 const RULES=['resolution','size','oldest','newest'],CELL={s:'104px',m:'150px',l:'220px'};
@@ -1555,7 +1701,7 @@ function paintStats(){const s=stateCache.stats||{};const cell=(k,v)=>el('div',{c
 function folderList(box,key){const list=cfg[key]||[];box.replaceChildren(...(list.length?list.map(p=>el('div',{className:'folder'},el('span',{textContent:p}),
   el('button',{textContent:'✕',title:t('remove'),onclick:run(()=>saveSetting({[key]:list.filter(x=>x!==p)}))}))):[el('div',{className:'dim',textContent:t('noneYet')})]))}
 function paintSettings(){paintStats();segPaint($('#langs'),L);segPaint($('#thumbSeg'),cfg.thumb||'m');
- $('#swRotation').classList.toggle('on',!!cfg.rotation);$('#swAuto').classList.toggle('on',!!cfg.autoScan);$('#autoRow').hidden=!(APP&&APP.setAutoScan);$('#swKeep').classList.toggle('on',!!cfg.keepResults);$('#swClean').classList.toggle('on',!!cfg.trashAutoClean);
+ $('#swRotation').classList.toggle('on',!!cfg.rotation);$('#swAuto').classList.toggle('on',!!cfg.autoScan);$('#swAi').classList.toggle('on',!!cfg.aiDiff);$('#aiRow').hidden=!stateCache.canAi;$('#autoRow').hidden=!(APP&&APP.setAutoScan);$('#swKeep').classList.toggle('on',!!cfg.keepResults);$('#swClean').classList.toggle('on',!!cfg.trashAutoClean);
  folderList($('#excludeList'),'excludes');folderList($('#preferList'),'preferDirs');
  $('#ruleOpts').replaceChildren(...RULES.map(r=>el('button',{className:'opt'+(cfg.keepRule===r?' on':''),onclick:run(async()=>{await saveSetting({keepRule:r});if(stateCache.groups)tell(t('ruleChanged'))})},
   el('span',{className:'dot'}),el('div',null,el('div',{textContent:t('r_'+r)}),el('div',{className:'dim',textContent:t('r_'+r+'Hint')})))))}
@@ -1599,6 +1745,7 @@ for(const b of document.querySelectorAll('#thumbSeg button'))b.onclick=run(()=>s
 $('#swRotation').onclick=run(()=>saveSetting({rotation:!cfg.rotation}));$('#swKeep').onclick=run(()=>saveSetting({keepResults:!cfg.keepResults}));
 $('#swClean').onclick=run(()=>saveSetting({trashAutoClean:!cfg.trashAutoClean}));
 $('#swAuto').onclick=run(()=>saveSetting({autoScan:!cfg.autoScan}));
+$('#swAi').onclick=run(()=>saveSetting({aiDiff:!cfg.aiDiff}));
 $('#clearCache').onclick=run(async()=>{if(!await ask(t('askClearCache'),{ok:t('clearCache'),danger:true}))return;await api('/api/cache/clear',{});tell(t('cacheCleared'))});
 $('#addExclude').onclick=run(()=>addFolder('excludes'));$('#addPrefer').onclick=run(()=>addFolder('preferDirs'));
 $('#statsReset').onclick=run(async()=>{if(await ask(t('askResetStats'),{ok:t('reset'),danger:true})){await api('/api/stats/reset',{});await poll()}});

@@ -18,6 +18,7 @@ final class PyBoot {
         Context app = c.getApplicationContext();
         Thumbs.init(app);
         Upscaler.init(app);
+        Lpips.init(app);
         if (!Python.isStarted()) Python.start(new AndroidPlatform(app));
         return Python.getInstance().getModule("imgdedup");
     }
