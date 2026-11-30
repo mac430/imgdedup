@@ -1,11 +1,17 @@
 package io.github.mac430.imgdedup;
 
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.Settings;
 
 import androidx.core.content.FileProvider;
@@ -16,16 +22,15 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Map;
 
@@ -55,6 +60,9 @@ class Updater {
     private final Sink sink;
     private volatile boolean working;
     private volatile String apkUrl;
+    private int gen;                 // 每次開始或停止輪詢就加一，舊的輪詢執行緒看到就結束
+    private static final String KEY_ID = "downloadId", APK_NAME = "imgdedup-update.apk",
+            APK_MIME = "application/vnd.android.package-archive";
 
     Updater(Activity act, Sink sink) {
         this.act = act;
@@ -119,6 +127,10 @@ class Updater {
 
     void downloadAndInstall() {
         if (working) return;
+        if (activeId() >= 0) {          // 已經在下載：接上進度就好
+            resume();
+            return;
+        }
         if (apkUrl == null) {
             check();
             return;
@@ -132,46 +144,158 @@ class Updater {
             }
             return;
         }
-        working = true;
+        try {
+            new File(act.getCacheDir(), "updates/imgdedup.apk").delete();   // 舊版留下的檔案
+            File apk = apkFile();
+            if (apk.exists() && !apk.delete()) throw new UpdateError("storage", "");
+            // 交給系統下載管理員：螢幕關閉、切到背景都會繼續，斷線會自動續傳，通知列也有進度
+            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(apkUrl))
+                    .setTitle(act.getString(R.string.app_name))
+                    .setMimeType(APK_MIME)
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setAllowedOverMetered(true)
+                    .setAllowedOverRoaming(true)
+                    .setDestinationInExternalFilesDir(act, Environment.DIRECTORY_DOWNLOADS, APK_NAME);
+            r.addRequestHeader("User-Agent", "imgdedup-android");
+            long id = dm().enqueue(r);
+            prefs().edit().putLong(KEY_ID, id).apply();
+            send("downloading", new JSONObject().put("percent", 0));
+            watch(id);
+        } catch (Exception e) {
+            fail(e);
+        }
+    }
+
+    /** 回到 App 時呼叫：接上進行中的下載，或處理背景時已經下載完成的檔案 */
+    void resume() {
+        long id = activeId();
+        if (id >= 0) watch(id);
+    }
+
+    private long activeId() {
+        return prefs().getLong(KEY_ID, -1);
+    }
+
+    private void forget(long id, boolean remove) {
+        prefs().edit().remove(KEY_ID).apply();
+        if (remove) dm().remove(id);       // 也會刪掉已下載的檔案
+    }
+
+    /** App 切到背景時停止輪詢（下載本身由系統繼續）；回來時 resume() 會接上 */
+    synchronized void pause() {
+        gen++;
+    }
+
+    private synchronized boolean alive(int g) {
+        return gen == g;
+    }
+
+    /** 每 0.5 秒查一次進度，算出最近幾秒的平均速度 */
+    private synchronized void watch(long id) {
+        final int g = ++gen;
         new Thread(() -> {
+            ArrayDeque<long[]> win = new ArrayDeque<>();   // {時間毫秒, 已下載位元組}
             try {
-                File dir = new File(act.getCacheDir(), "updates");
-                if (!dir.isDirectory() && !dir.mkdirs()) throw new UpdateError("storage", "");
-                File apk = new File(dir, "imgdedup.apk");
-                HttpURLConnection c = open(apkUrl, Collections.emptyMap());
-                if (c.getResponseCode() != 200) throw new UpdateError("http", String.valueOf(c.getResponseCode()));
-                long total = c.getContentLengthLong();
-                try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(apk)) {
-                    byte[] buf = new byte[64 * 1024];
-                    long done = 0;
-                    int lastPct = -1, n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        done += n;
-                        int pct = total > 0 ? (int) (done * 100 / total) : 0;
-                        if (pct != lastPct) {
-                            lastPct = pct;
-                            send("downloading", new JSONObject().put("percent", pct));
-                        }
+                while (alive(g)) {
+                    long[] st = query(id);
+                    if (st == null) {                       // 使用者從通知列取消了
+                        forget(id, false);
+                        send("error", new JSONObject().put("code", "cancelled").put("detail", "")
+                                .put("canInstall", apkUrl != null));
+                        return;
                     }
+                    int status = (int) st[0];
+                    long done = st[1], total = st[2], reason = st[3];
+                    if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                        forget(id, false);
+                        install(id);
+                        return;
+                    }
+                    if (status == DownloadManager.STATUS_FAILED) {
+                        forget(id, true);
+                        throw failure(reason);
+                    }
+                    long now = SystemClock.elapsedRealtime();
+                    win.addLast(new long[]{now, done});
+                    while (win.size() > 2 && now - win.peekFirst()[0] > 4000) win.removeFirst();
+                    long dt = now - win.peekFirst()[0], speed = dt >= 900 ? (done - win.peekFirst()[1]) * 1000 / dt : -1;
+                    JSONObject j = new JSONObject()
+                            .put("percent", total > 0 ? (int) (done * 100 / total) : 0)
+                            .put("done", done).put("total", total).put("speed", speed)
+                            .put("paused", status == DownloadManager.STATUS_PAUSED)
+                            .put("pauseReason", status == DownloadManager.STATUS_PAUSED ? pauseCode(reason) : "");
+                    send("downloading", j);
+                    Thread.sleep(500);
                 }
-                PackageInfo info = act.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
-                if (info == null || !act.getPackageName().equals(info.packageName))
-                    throw new UpdateError("notThisApp", "");
-                if (PackageInfoCompat.getLongVersionCode(info) <= localCode())
-                    throw new UpdateError("notNewer", "");
-                Uri uri = FileProvider.getUriForFile(act, act.getPackageName() + ".files", apk);
-                Intent i = new Intent(Intent.ACTION_VIEW)
-                        .setDataAndType(uri, "application/vnd.android.package-archive")
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                act.runOnUiThread(() -> act.startActivity(i));
-                send("installing", new JSONObject());
             } catch (Exception e) {
-                fail(e);
-            } finally {
-                working = false;
+                if (alive(g)) fail(e);
             }
         }, "imgdedup-download").start();
+    }
+
+    /** {狀態, 已下載, 總大小, 原因}；找不到這筆下載回傳 null */
+    private long[] query(long id) {
+        try (Cursor c = dm().query(new DownloadManager.Query().setFilterById(id))) {
+            if (c == null || !c.moveToFirst()) return null;
+            return new long[]{
+                    c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
+                    c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                    c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)),
+                    c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))};
+        }
+    }
+
+    private static String pauseCode(long reason) {
+        if (reason == DownloadManager.PAUSED_WAITING_FOR_NETWORK) return "network";
+        if (reason == DownloadManager.PAUSED_QUEUED_FOR_WIFI) return "wifi";
+        if (reason == DownloadManager.PAUSED_WAITING_TO_RETRY) return "retry";
+        return "other";
+    }
+
+    private static UpdateError failure(long reason) {
+        if (reason == DownloadManager.ERROR_INSUFFICIENT_SPACE || reason == DownloadManager.ERROR_DEVICE_NOT_FOUND
+                || reason == DownloadManager.ERROR_FILE_ERROR || reason == DownloadManager.ERROR_FILE_ALREADY_EXISTS)
+            return new UpdateError("storage", "");
+        if (reason >= 400 && reason < 600) return new UpdateError("http", String.valueOf(reason));
+        if (reason == DownloadManager.ERROR_TOO_MANY_REDIRECTS) return new UpdateError("redirect", "");
+        if (reason == DownloadManager.ERROR_HTTP_DATA_ERROR || reason == DownloadManager.ERROR_CANNOT_RESUME
+                || reason == DownloadManager.ERROR_UNHANDLED_HTTP_CODE)
+            return new UpdateError("network", "");
+        return new UpdateError("unknown", "DownloadManager " + reason);
+    }
+
+    private void install(long id) throws Exception {
+        File apk = apkFile();
+        PackageInfo info = apk.isFile() ? act.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0) : null;
+        if (info == null || !act.getPackageName().equals(info.packageName)) {
+            dm().remove(id);
+            throw new UpdateError("notThisApp", "");
+        }
+        if (PackageInfoCompat.getLongVersionCode(info) <= localCode()) {
+            dm().remove(id);              // 已經裝好這一版了：清掉舊檔，不用提示
+            send("latest", new JSONObject().put("latest", versionName(act)).put("canInstall", false));
+            return;
+        }
+        Uri uri = FileProvider.getUriForFile(act, act.getPackageName() + ".files", apk);
+        Intent i = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, APK_MIME)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        act.runOnUiThread(() -> act.startActivity(i));
+        send("installing", new JSONObject());
+    }
+
+    private File apkFile() throws UpdateError {
+        File dir = act.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) throw new UpdateError("storage", "");
+        return new File(dir, APK_NAME);
+    }
+
+    private DownloadManager dm() {
+        return (DownloadManager) act.getSystemService(Context.DOWNLOAD_SERVICE);
+    }
+
+    private SharedPreferences prefs() {
+        return act.getSharedPreferences("updater", Context.MODE_PRIVATE);
     }
 
     /** 開啟連線並自己處理轉址；所有標頭都要在連線前設定 */

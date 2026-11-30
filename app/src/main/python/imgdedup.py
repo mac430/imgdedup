@@ -1495,10 +1495,10 @@ const I18N={
  failedN:'{n} 個檔案沒有移動：',restored:'已還原 {n} 個檔案。',restSkip:'{n} 個因原位置有同名檔而留在回收區。',rescan:'請重新掃描以更新清單。',
  askEmpty:'永久刪除回收區內所有檔案？\n這個動作無法復原！',
  lowResAsk:'保留下來的圖片中，有 {n} 張解析度很低（例如 {ex}）。\n要進入超解析度模式放大嗎？',goUpscale:'前往超解析度',later:'稍後',
- u_checking:'正在檢查…',u_latest:'目前已是最新版本（{v}）',u_available:'有新版本 {v}（目前 {c}）',u_downloading:'下載中… {p}%',u_installing:'下載完成，請在系統視窗中按「安裝」',
+ u_checking:'正在檢查…',u_latest:'目前已是最新版本（{v}）',u_available:'有新版本 {v}（目前 {c}）',u_downloading:'下載中… {p}%',u_dlDetail:'{d} / {t}・{s}',u_eta:'約剩 {e}',u_measuring:'計算速度中…',u_paused_network:'等待網路連線，恢復後會自動繼續',u_paused_wifi:'等待 Wi-Fi 連線，連上後會自動繼續',u_paused_retry:'連線中斷，馬上自動重試',u_paused_other:'下載暫停中，稍後會自動繼續',u_bgHint:'可以關螢幕或切到別的 App，下載會繼續；完成後回到這裡就會開始安裝',t_min:'{m} 分 {s} 秒',t_sec:'{s} 秒',u_installing:'下載完成，請在系統視窗中按「安裝」',
  u_needPermission:'請允許本 App「安裝未知應用程式」，回來後再按一次「下載並安裝」',u_error:'更新失敗：{m}',u_browser:'已在新分頁開啟下載頁面',
  ue_network:'無法連線，請檢查網路',ue_timeout:'連線逾時，請稍後再試',ue_noRelease:'目前還沒有發布任何版本',ue_http:'伺服器回應錯誤（{d}）',ue_notThisApp:'下載的檔案不是這個 App 的安裝檔',
- ue_notNewer:'下載的版本沒有比較新',ue_redirect:'下載網址異常',ue_storage:'無法寫入暫存檔',ue_unknown:'發生未知錯誤（{d}）',
+ ue_notNewer:'下載的版本沒有比較新',ue_redirect:'下載網址異常',ue_storage:'無法儲存安裝檔，請確認手機空間是否足夠',ue_cancelled:'下載已取消',ue_unknown:'發生未知錯誤（{d}）',
  e_noFolder:'找不到這個資料夾',e_isTrash:'不能掃描回收區',e_busy:'目前有工作正在進行，請稍候',e_trashLink:'回收區是捷徑，為安全起見停止操作',e_modified:'掃描後檔案已被修改，請重新掃描',
  e_notReady:'請先選擇資料夾並等掃描完成',e_badUrl:'網址不正確，請重新開啟 App',e_notFound:'找不到項目，請重新掃描',e_badName:'檔名編碼異常，請先重新命名',e_cannotOpen:'沒有權限打開這個資料夾',
  e_noFile:'找不到分享的圖片',e_noUpscale:'這個版本無法使用超解析度',e_tooLarge:'圖片太大，放大後會超過 3600 萬像素，請改用 2×',e_upscaleFailed:'放大失敗（可能是記憶體不足，請改用 2× 再試）',
@@ -1535,10 +1535,10 @@ const I18N={
  failedN:'{n} 个文件没有移动：',restored:'已还原 {n} 个文件。',restSkip:'{n} 个因原位置有同名文件而留在回收区。',rescan:'请重新扫描以更新列表。',
  askEmpty:'永久删除回收区内所有文件？\n此操作无法撤销！',
  lowResAsk:'保留下来的图片中，有 {n} 张分辨率很低（例如 {ex}）。\n要进入超分辨率模式放大吗？',goUpscale:'前往超分辨率',later:'稍后',
- u_checking:'正在检查…',u_latest:'当前已是最新版本（{v}）',u_available:'有新版本 {v}（当前 {c}）',u_downloading:'下载中… {p}%',u_installing:'下载完成，请在系统窗口中点击“安装”',
+ u_checking:'正在检查…',u_latest:'当前已是最新版本（{v}）',u_available:'有新版本 {v}（当前 {c}）',u_downloading:'下载中… {p}%',u_dlDetail:'{d} / {t}・{s}',u_eta:'约剩 {e}',u_measuring:'正在计算速度…',u_paused_network:'等待网络连接，恢复后会自动继续',u_paused_wifi:'等待 Wi-Fi 连接，连上后会自动继续',u_paused_retry:'连接中断，马上自动重试',u_paused_other:'下载已暂停，稍后会自动继续',u_bgHint:'可以关屏幕或切到别的 App，下载会继续；完成后回到这里就会开始安装',t_min:'{m} 分 {s} 秒',t_sec:'{s} 秒',u_installing:'下载完成，请在系统窗口中点击“安装”',
  u_needPermission:'请允许本 App“安装未知应用”，返回后再点一次“下载并安装”',u_error:'更新失败：{m}',u_browser:'已在新标签页打开下载页面',
  ue_network:'无法连接，请检查网络',ue_timeout:'连接超时，请稍后再试',ue_noRelease:'目前还没有发布任何版本',ue_http:'服务器返回错误（{d}）',ue_notThisApp:'下载的文件不是本 App 的安装包',
- ue_notNewer:'下载的版本并不更新',ue_redirect:'下载地址异常',ue_storage:'无法写入临时文件',ue_unknown:'发生未知错误（{d}）',
+ ue_notNewer:'下载的版本并不更新',ue_redirect:'下载地址异常',ue_storage:'无法保存安装包，请确认手机空间是否足够',ue_cancelled:'下载已取消',ue_unknown:'发生未知错误（{d}）',
  e_noFolder:'找不到这个文件夹',e_isTrash:'不能扫描回收区',e_busy:'目前有任务正在进行，请稍候',e_trashLink:'回收区是快捷方式，为安全起见停止操作',e_modified:'扫描后文件已被修改，请重新扫描',
  e_notReady:'请先选择文件夹并等扫描完成',e_badUrl:'网址不正确，请重新打开 App',e_notFound:'找不到项目，请重新扫描',e_badName:'文件名编码异常，请先重命名',e_cannotOpen:'没有权限打开这个文件夹',
  e_noFile:'找不到分享的图片',e_noUpscale:'这个版本无法使用超分辨率',e_tooLarge:'图片太大，放大后会超过 3600 万像素，请改用 2×',e_upscaleFailed:'放大失败（可能是内存不足，请改用 2× 再试）',
@@ -1575,10 +1575,10 @@ const I18N={
  failedN:'{n} files were not moved:',restored:'Restored {n} files.',restSkip:'{n} stayed in the trash because a file with the same name already exists.',rescan:'Please scan again to refresh the list.',
  askEmpty:'Permanently delete everything in the trash folder?\nThis cannot be undone!',
  lowResAsk:'{n} of the images you kept have a low resolution (e.g. {ex}).\nOpen super-resolution to upscale them?',goUpscale:'Open super-resolution',later:'Later',
- u_checking:'Checking…',u_latest:'You have the latest version ({v})',u_available:'New version {v} available (current {c})',u_downloading:'Downloading… {p}%',u_installing:'Downloaded. Tap "Install" in the system dialog.',
+ u_checking:'Checking…',u_latest:'You have the latest version ({v})',u_available:'New version {v} available (current {c})',u_downloading:'Downloading… {p}%',u_dlDetail:'{d} / {t} · {s}',u_eta:'about {e} left',u_measuring:'Measuring speed…',u_paused_network:'Waiting for a network connection; it will resume automatically',u_paused_wifi:'Waiting for Wi-Fi; it will resume automatically',u_paused_retry:'Connection lost, retrying shortly',u_paused_other:'Download paused; it will resume automatically',u_bgHint:'You can turn off the screen or switch apps; the download continues. Come back here when it finishes to install.',t_min:'{m} min {s} s',t_sec:'{s} s',u_installing:'Downloaded. Tap "Install" in the system dialog.',
  u_needPermission:'Please allow this app to "install unknown apps", then come back and tap "Download & install" again',u_error:'Update failed: {m}',u_browser:'Opened the download page in a new tab',
  ue_network:'No connection, please check your network',ue_timeout:'Connection timed out, please try again later',ue_noRelease:'No version has been released yet',ue_http:'Server error ({d})',ue_notThisApp:'The downloaded file is not an installer for this app',
- ue_notNewer:'The downloaded version is not newer',ue_redirect:'Unexpected download address',ue_storage:'Could not write the temporary file',ue_unknown:'Unknown error ({d})',
+ ue_notNewer:'The downloaded version is not newer',ue_redirect:'Unexpected download address',ue_storage:'Could not save the installer. Check that your phone has enough free space',ue_cancelled:'Download cancelled',ue_unknown:'Unknown error ({d})',
  e_noFolder:'Folder not found',e_isTrash:'The trash folder cannot be scanned',e_busy:'Another task is running, please wait',e_trashLink:'The trash folder is a link; stopped for safety',e_modified:'The file changed after scanning; please scan again',
  e_notReady:'Choose a folder and wait for the scan to finish first',e_badUrl:'Invalid address, please reopen the app',e_notFound:'Item not found, please scan again',e_badName:'Invalid file name encoding; please rename the file',e_cannotOpen:'No permission to open this folder',
  e_noFile:'The shared image could not be found',e_noUpscale:'Super-resolution is not available in this version',e_tooLarge:'Image too large: the result would exceed 36 megapixels; try 2×',e_upscaleFailed:'Upscaling failed (possibly out of memory; try 2×)',
@@ -1723,12 +1723,18 @@ function paintJob(){const j=stateCache.job;const running=!!(j&&j.running);$('#up
  $('#upProg').value=j.total?j.done/j.total*100:0;$('#upCur').textContent=j.current||'';
  $('#upResults').replaceChildren(...j.results.map(r=>el('div',{className:'result',textContent:r.out?t('upOk',{name:r.rel,out:r.out}):'✕ '+r.rel+'：'+t('e_'+r.code,{detail:r.detail||''})})))}
 // ── 更新 ──
+function fmtMB(b){return (b/1048576).toFixed(b>=104857600?0:1)+' MB'}
+function fmtDur(sec){sec=Math.max(1,Math.round(sec));return sec>=60?t('t_min',{m:Math.floor(sec/60),s:sec%60}):t('t_sec',{s:sec})}
 function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='downloading';$('#upd').disabled=['checking','downloading'].includes(d.state);
  $('#inst').hidden=!['available','needPermission','error'].includes(d.state)||!d.canInstall;$('#inst').disabled=false;
  let m='';
  if(d.state==='checking')m=t('u_checking');else if(d.state==='latest')m=t('u_latest',{v:d.latest||''});
  else if(d.state==='available')m=t('u_available',{v:d.latest,c:d.current})+(d.notes?'\n'+d.notes:'');
- else if(d.state==='downloading'){m=t('u_downloading',{p:d.percent||0});p.value=d.percent||0}
+ else if(d.state==='downloading'){m=t('u_downloading',{p:d.percent||0});p.value=d.percent||0;
+  if(d.total>0){const sp=d.paused?t('u_paused_'+(d.pauseReason||'other')):d.speed>=0?fmtMB(d.speed)+'/s':t('u_measuring');
+   m+='\n'+t('u_dlDetail',{d:fmtMB(d.done),t:fmtMB(d.total),s:sp});
+   if(!d.paused&&d.speed>0)m+='\n'+t('u_eta',{e:fmtDur((d.total-d.done)/d.speed)})}
+  m+='\n'+t('u_bgHint')}
  else if(d.state==='installing')m=t('u_installing');else if(d.state==='needPermission')m=t('u_needPermission');
  else if(d.state==='error')m=t('u_error',{m:t('ue_'+(d.code||'unknown'),{d:d.detail||''})});
  $('#updMsg').textContent=m}

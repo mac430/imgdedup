@@ -214,12 +214,19 @@ public class MainActivity extends ComponentActivity {
     protected void onResume() {
         super.onResume();
         emit("resume", null);
+        if (updater != null) updater.resume();
     }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
         emit("resume", null);
+    }
+
+    @Override
+    protected void onPause() {
+        if (updater != null) updater.pause();
+        super.onPause();
     }
 
     @Override
