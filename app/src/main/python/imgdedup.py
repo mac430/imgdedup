@@ -15,6 +15,7 @@ Android app 版會由 App 外殼呼叫 start_server()。
 """
 import argparse
 import hashlib
+import importlib.util
 import io
 import itertools
 import json
@@ -86,7 +87,10 @@ DEFAULT_SETTINGS = {
     "lang": None, "threshold": 10, "keepResults": True, "excludes": [], "keepRule": "resolution",
     "preferDirs": [], "trashAutoClean": True, "thumb": "m", "rotation": True, "trashRoots": [],
     "autoScan": False, "lastRoot": None, "aiDiff": True,
+    "sortBy": "save", "filterKind": "all", "filterDir": "", "charLevel": "normal",
 }
+SORTS = ("save", "size", "newest", "oldest", "folder")
+KINDS = ("exact", "same", "variant", "similar", "rotated")
 THUMB_SIZE = 512       # 向系統要的縮圖大小（Android 相簿已產生的縮圖）
 THUMBS = None          # Android 版：Java 的 Thumbs 類別；電腦／Termux 版為 None
 _APP = None            # 同一個程序只有一個 App（前景介面與背景掃描共用）
@@ -100,6 +104,14 @@ AI_DIFF_MAX = 0.45
 AI_EXTRA_HAMMING = 14  # 開啟 AI 時，指紋差距再放寬這麼多，讓 AI 檢查像素比對看不到的差分
 AI_EXTRA_TOPK = 3      # 放寬範圍內每張圖只看最接近的幾張，手機上才跑得動
 LPIPS_SIZE = 400
+
+# ── 找同一個角色（deepghs 的 CCIP 模型，OpenRAIL 授權，由使用者的裝置直接向原作者下載）──
+# 上游的差異值 = (1 - 餘弦相似度) / 2（已用上游 12 張範例核對，誤差 < 1e-6）；
+# 上游門檻 0.178475（F1 最高點）。這裡用平均連結分群，避免一張接一張把不同角色串在一起
+CCIP_SIZE, CCIP_DIM = 384, 768
+CCIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+CCIP_STD = (0.26862954, 0.26130258, 0.27577711)
+CHAR_LEVELS = {"strict": 0.14, "normal": 0.178475, "loose": 0.22}
 STAT_KEYS = ("scans", "scanned", "trashed", "trashedBytes", "deleted", "deletedBytes", "restored", "upscaled")
 TRASH_DAYS = 30
 
@@ -260,6 +272,7 @@ def open_db(path):
     db.execute("CREATE TABLE IF NOT EXISTS results(k TEXT PRIMARY KEY, v TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime INT, data TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS ai_pairs(a TEXT, b TEXT, d REAL, PRIMARY KEY(a, b))")
+    db.execute("CREATE TABLE IF NOT EXISTS ccip(path TEXT PRIMARY KEY, size INT, mtime INT, feat BLOB)")
     if "ph8" not in [r[1] for r in db.execute("PRAGMA table_info(files)")]:
         db.execute("ALTER TABLE files ADD COLUMN ph8 TEXT")
     return db
@@ -358,6 +371,122 @@ def load_ai():
         return OrtLpips(folder) if os.path.isfile(os.path.join(folder, "lpips_diff.onnx")) else None
     except Exception:
         return None
+
+
+def ccip_input(path):
+    """CCIP 的輸入：384×384、雙線性縮放、白底 RGB（跟 imgutils 的前處理相同）"""
+    img = load_rgb(path, CCIP_SIZE)[0]
+    return img.resize((CCIP_SIZE, CCIP_SIZE), Image.BILINEAR).tobytes()
+
+
+class OrtCcip:
+    """電腦版：有安裝 onnxruntime 而且找得到模型檔時使用"""
+
+    def __init__(self, model):
+        self.model, self.session = model, None
+
+    def ready(self):
+        return os.path.isfile(self.model)
+
+    def open(self):
+        import onnxruntime as ort
+        opt = ort.SessionOptions()
+        opt.log_severity_level = 3
+        self.session = ort.InferenceSession(self.model, opt)
+
+    def close(self):
+        self.session = None
+
+    def feature(self, rgb):
+        x = np.frombuffer(rgb, np.uint8).reshape(CCIP_SIZE, CCIP_SIZE, 3).astype(np.float32) / 255
+        x = (x - np.array(CCIP_MEAN, np.float32)) / np.array(CCIP_STD, np.float32)
+        return self.session.run(["output"], {"input": x.transpose(2, 0, 1)[None]})[0][0]
+
+
+class JavaCcip:
+    """Android 版：由 Java 的 ONNX Runtime 執行"""
+
+    def __init__(self, cls):
+        self.cls = cls
+
+    def ready(self):
+        return bool(self.cls.ready())
+
+    def open(self):
+        if not self.cls.open():
+            raise UserError("charModel")
+
+    def close(self):
+        self.cls.close()
+
+    def feature(self, rgb):
+        out = self.cls.feature(rgb)
+        if out is None:
+            raise UserError("charModel")
+        return np.frombuffer(bytes(out), "<f4")
+
+
+def load_ccip():
+    try:
+        from java import jclass   # Chaquopy
+        return JavaCcip(jclass("io.github.mac430.imgdedup.Ccip"))
+    except Exception:
+        pass
+    try:
+        if importlib.util.find_spec("onnxruntime") is None:
+            return None
+    except (ImportError, ValueError):
+        return None
+    folder = os.environ.get("IMGDEDUP_CCIP") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "models", "ccip")
+    return OrtCcip(os.path.join(folder, "model_feat.onnx"))
+
+
+def cluster_features(feats, limit, cancel=None):
+    """平均連結的階層式分群：兩群之間「平均差異」不超過 limit 才合併。回傳每群的索引
+
+    特徵先正規化，群的平均向量內積就是兩群所有配對的平均餘弦相似度，所以不必存整個 n×n 矩陣。
+    平均連結有「合併後不會變得更像」的性質：最像的對象都不夠像的群，之後也不可能再合併，可以提早排除。
+    """
+    feats = np.asarray(feats, np.float32).reshape(-1, CCIP_DIM)
+    feats = feats / np.maximum(np.linalg.norm(feats, axis=1, keepdims=True), 1e-12)
+    need = 1 - 2 * limit
+    sums, count = feats.copy(), np.ones(len(feats), np.float32)
+    members, done = [[i] for i in range(len(feats))], []
+    while len(members) > 1:
+        if cancel is not None and cancel.is_set():
+            break
+        k = len(members)
+        mean = sums / count[:, None]
+        best, arg = np.empty(k, np.float32), np.empty(k, np.int64)
+        for s0 in range(0, k, 512):
+            e0 = min(k, s0 + 512)
+            m = mean[s0:e0] @ mean.T
+            m[np.arange(e0 - s0), np.arange(s0, e0)] = -2
+            arg[s0:e0] = m.argmax(1)
+            best[s0:e0] = m[np.arange(e0 - s0), arg[s0:e0]]
+        alive = best >= need
+        idx = np.arange(k)
+        left = idx[alive & (arg[arg] == idx) & (idx < arg)]     # 互為最像的一對，可以同時合併
+        if alive.any() and not len(left):                        # 浮點誤差造成沒有互為最像：合併最像的那對
+            i = int(best.argmax())
+            lo, hi = sorted((i, int(arg[i])))
+            left, arg[lo] = np.array([lo]), hi
+        gone = np.zeros(k, bool)
+        for i in left.tolist():
+            j = int(arg[i])
+            sums[i] += sums[j]
+            count[i] += count[j]
+            members[i] += members[j]
+            gone[j] = True
+            alive[i] = True
+        done += [members[i] for i in idx[~alive & ~gone].tolist()]
+        keep = alive & ~gone
+        sums, count = sums[keep], count[keep]
+        members = [members[i] for i in idx[keep].tolist()]
+        if not len(left):
+            break
+    return done + members
 
 
 def is_under(path, folders):
@@ -725,6 +854,11 @@ class App:
         self.job = None            # 超解析度工作狀態
         self.job_cancel = threading.Event()
         self.ready = threading.Event()
+        self.ccip = load_ccip()
+        self.char = {"running": False, "phase": "", "done": 0, "total": 0, "message": "", "args": {}, "root": None,
+                     "eta": None}
+        self.char_groups, self.char_by_id = [], {}
+        self.char_cancel = threading.Event()
         self._ai = False           # 尚未載入；None 表示這個環境沒有 AI 模型
         self.last_active = 0.0     # 最後一次有人操作介面的時間（背景掃描會避開）
         open_db(db_path).close()
@@ -777,6 +911,10 @@ class App:
             "rotation": lambda v: isinstance(v, bool),
             "autoScan": lambda v: isinstance(v, bool),
             "aiDiff": lambda v: isinstance(v, bool),
+            "sortBy": lambda v: v in SORTS,
+            "filterKind": lambda v: v == "all" or v in KINDS,
+            "filterDir": lambda v: isinstance(v, str) and len(v) < 4096,
+            "charLevel": lambda v: v in CHAR_LEVELS,
         }
         for k, v in patch.items():
             if k not in checks or not checks[k](v):
@@ -792,9 +930,11 @@ class App:
             self._write("settings", k, v)
         if patch.get("keepResults") is False:
             self._write("results", "last", None)
+            self._write("results", "chars", None)
         elif patch.get("keepResults") is True:
             with self.lock:
                 self.save_results()
+                self.save_chars()
         return self.settings()
 
     def stats(self):
@@ -810,10 +950,11 @@ class App:
 
     def clear_cache(self):
         with self.lock:
-            if self.scanning:
+            if self.scanning or self.char["running"]:
                 raise UserError("busy")
             db = open_db(self.db_path)
             db.execute("DELETE FROM files")
+            db.execute("DELETE FROM ccip")
             db.execute("DELETE FROM dirs")
             db.commit()
             db.execute("VACUUM")
@@ -859,6 +1000,7 @@ class App:
                 for root in cfg["trashRoots"]:
                     self.purge_trash(root)
             if cfg["keepResults"]:
+                self.load_chars()
                 self.load_results()
         except Exception:
             pass
@@ -916,7 +1058,7 @@ class App:
         if TRASH in root.split(os.sep):
             raise UserError("isTrash")
         with self.lock:
-            if self.scanning or (self.job and self.job["running"]):
+            if self.scanning or (self.job and self.job["running"]) or self.char["running"]:
                 raise UserError("busy")
             self.scanning, self.root, self.threshold = True, root, max(0, min(int(threshold), 20))
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
@@ -954,9 +1096,213 @@ class App:
         finally:
             self.scanning = False
 
+    # ── 排序與篩選 ──
+    def view_groups(self):
+        """依設定排序、篩選後的群組 [(gid, files)]。呼叫時要持有 self.lock"""
+        cfg = self.settings()
+        kind, folder = cfg["filterKind"], cfg["filterDir"]
+        items = list(self.groups.items())
+        if folder and not any(self._in_dir(f, folder) for _, g in items for f in g):
+            folder = ""                       # 換了資料夾或已經清空：不要讓畫面空白又找不到原因
+        if kind != "all":
+            items = [x for x in items if any(f["kind"] == kind for f in x[1])]
+        if folder:
+            items = [x for x in items if any(self._in_dir(f, folder) for f in x[1])]
+        keys = {"save": lambda g: (-sum(f["size"] for f in g if f["kind"] in ("exact", "same")),),
+                "size": lambda g: (-sum(f["size"] for f in g),),
+                "newest": lambda g: (-max(f["mtime"] for f in g),),
+                "oldest": lambda g: (min(f["mtime"] for f in g),),
+                "folder": lambda g: (os.path.dirname(g[0]["rel"]).lower(), g[0]["rel"].lower())}
+        key = keys[cfg["sortBy"]]
+        items.sort(key=lambda x: key(x[1]))
+        return items, kind, folder
+
+    @staticmethod
+    def _in_dir(f, folder):
+        d = os.path.dirname(f["rel"])
+        return d == folder or d.startswith(folder + os.sep) or (folder == "." and not d)
+
+    def group_dirs(self):
+        """群組裡出現過的資料夾與組數，給篩選選單用（"." 是最上層）"""
+        with self.lock:
+            n = Counter()
+            for g in self.groups.values():
+                seen = set()
+                for f in g:
+                    d = os.path.dirname(f["rel"])
+                    if not d:
+                        seen.add(".")
+                    while d:
+                        seen.add(d)
+                        d = os.path.dirname(d)
+                n.update(seen)
+        top = sorted(n, key=lambda d: (-n[d], d))[:300]
+        return [{"path": d, "groups": n[d]} for d in sorted(top, key=lambda d: (d != ".", d.lower()))]
+
+    # ── 找同一個角色 ──
+    def start_chars(self, root):
+        root = os.path.realpath(os.path.expanduser(root))
+        if self.ccip is None or not self.ccip.ready():
+            raise UserError("charModel")
+        if not os.path.isdir(root):
+            raise UserError("noFolder")
+        if TRASH in root.split(os.sep):
+            raise UserError("isTrash")
+        with self.lock:
+            if self.scanning or (self.job and self.job["running"]) or self.char["running"]:
+                raise UserError("busy")
+            self.char = {"running": True, "phase": "list", "done": 0, "total": 0, "message": "", "args": {},
+                         "root": root, "eta": None}
+            self.char_groups, self.char_by_id = [], {}
+            self.char_cancel.clear()
+        threading.Thread(target=self._scan_chars, args=(root,), daemon=True).start()
+        return {}
+
+    def _char_progress(self, phase, done, total):
+        self.char.update(phase=phase, done=done, total=total)
+
+    def _scan_chars(self, root):
+        try:
+            cfg = self.settings()
+            files, _ = collect(root, self.db_path, self._char_progress, self.char_cancel, self.workers,
+                               cfg["excludes"], THUMBS)
+            same = {}
+            for f in files:
+                if not f["flat"]:
+                    same.setdefault(f["sha"], []).append(f)
+            reps = [v[0] for v in same.values()]
+            feats, failed = self._char_features(reps)
+            have = [f for f in reps if f["path"] in feats]
+            clusters = [] if self.char_cancel.is_set() or not have else self._cluster(
+                np.stack([feats[f["path"]] for f in have]), CHAR_LEVELS[cfg["charLevel"]])
+            groups = [[x for i in c for x in same[have[i]["sha"]]] for c in clusters if len(c) > 1]
+            with self.lock:
+                if self.char_cancel.is_set():
+                    self.char.update(message="cancelled", args={})
+                else:
+                    self._set_chars(groups)
+                    self.char.update(message="done", args={
+                        "files": len(files), "rest": len(have) - sum(len(c) for c in clusters if len(c) > 1),
+                        "failed": failed})
+                    self.save_chars()
+        except UserError as e:
+            self.char.update(message="failed", args={"code": e.code})
+        except Exception as e:
+            self.char.update(message="failed", args={"error": f"{type(e).__name__}: {e}"})
+        finally:
+            self.char["running"] = False
+
+    def _cluster(self, feats, limit):
+        self._char_progress("group", 0, 0)
+        return cluster_features(feats, limit, self.char_cancel)
+
+    def _char_features(self, reps):
+        """取得每張圖的角色特徵：有快取就用快取，沒有才跑模型。中途取消也會留下已經算好的"""
+        out, todo, failed = {}, [], 0
+        db = open_db(self.db_path)
+        try:
+            known = {p: (size, mtime, blob) for p, size, mtime, blob in db.execute("SELECT * FROM ccip")}
+            for f in reps:
+                hit = known.get(f["path"])
+                if hit and hit[:2] == (f["size"], f["mtime"]) and len(hit[2]) == CCIP_DIM * 2:
+                    out[f["path"]] = np.frombuffer(hit[2], "<f2").astype(np.float32)
+                else:
+                    todo.append(f)
+            del known
+            done = total0 = len(out)
+            self._char_progress("char", done, len(reps))
+            if not todo or self.char_cancel.is_set():
+                return out, failed
+
+            def decode(f):
+                if self.char_cancel.is_set():
+                    return None
+                try:
+                    return ccip_input(f["path"])
+                except Exception:
+                    return None
+
+            self.ccip.open()
+            start = time.monotonic()
+            with ThreadPoolExecutor(2) as pool:
+                for s0 in range(0, len(todo), 8):              # 一次只先解碼幾張，避免占太多記憶體
+                    if self.char_cancel.is_set():
+                        break
+                    part = todo[s0:s0 + 8]
+                    for f, rgb in zip(part, pool.map(decode, part)):
+                        if self.char_cancel.is_set():
+                            break
+                        done += 1
+                        if rgb is None:
+                            failed += 1
+                        else:
+                            v = np.asarray(self.ccip.feature(rgb), np.float32)
+                            v = v / max(float(np.linalg.norm(v)), 1e-12)
+                            out[f["path"]] = v
+                            db.execute("INSERT OR REPLACE INTO ccip VALUES(?,?,?,?)",
+                                       (f["path"], f["size"], f["mtime"], v.astype("<f2").tobytes()))
+                        if done - total0 >= 5:
+                            self.char["eta"] = int((time.monotonic() - start) / (done - total0) * (len(reps) - done))
+                        self._char_progress("char", done, len(reps))
+                    db.commit()
+            return out, failed
+        finally:
+            self.char["eta"] = None
+            db.commit()
+            db.close()
+            self.ccip.close()                                  # 模型約占 200 MB 記憶體，用完就釋放
+
+    CHAR_KEYS = ("path", "rel", "size", "mtime", "w", "h")
+
+    def _set_chars(self, groups):
+        self.char_groups, self.char_by_id = [], {}
+        for g in sorted(groups, key=lambda g: -len(g)):
+            items = [{**{k: f[k] for k in self.CHAR_KEYS}, "id": next(self._ids)} for f in g]
+            self.char_groups.append(items)
+            self.char_by_id.update((f["id"], f) for f in items)
+
+    def save_chars(self):
+        if not self.char["root"] or self.char["running"] and self.char["message"] != "done" \
+                or not self.settings()["keepResults"]:
+            return
+        self._write("results", "chars", {
+            "root": self.char["root"], "time": int(time.time()), "args": self.char["args"],
+            "groups": [[[f[k] for k in self.CHAR_KEYS] for f in g] for g in self.char_groups]})
+
+    def load_chars(self):
+        data = self._read("results", "chars", None)
+        if not data:
+            return
+        groups = [[dict(zip(self.CHAR_KEYS, f)) for f in g] for g in data["groups"]]
+        with self.lock:
+            if self.char["running"] or self.char["root"]:
+                return
+            self._set_chars(groups)
+            self.char.update(root=data["root"], message="done", args=data["args"])
+
+    def char_page(self, offset, limit, preview):
+        """一頁角色群組；已經被刪除或移走的圖片不列出"""
+        with self.lock:
+            out = []
+            for n, g in enumerate(self.char_groups[offset:offset + limit], offset):
+                alive = [f for f in g if os.path.exists(f["path"])]
+                out.append({"index": n, "count": len(alive), "files": self._char_view(alive[:preview])})
+            return {"total": len(self.char_groups), "groups": out}
+
+    def char_group(self, index):
+        with self.lock:
+            if not 0 <= index < len(self.char_groups):
+                raise UserError("notFound")
+            return {"files": self._char_view([f for f in self.char_groups[index] if os.path.exists(f["path"])])}
+
+    @staticmethod
+    def _char_view(files):
+        return [{k: f[k] for k in ("id", "rel", "size", "w", "h")} for f in files]
+
     def state(self):
         with self.lock:
             sug = [f for g in self.groups.values() for f in g if f["kind"] in ("exact", "same")]
+            trash = self.read_manifest()
             job = dict(self.job) if self.job else None
             if job:
                 job["results"] = job["results"][-50:]
@@ -966,11 +1312,19 @@ class App:
                     "groups": len(self.groups), "suggested": len(sug),
                     "suggestedBytes": sum(f["size"] for f in sug),
                     "errors": self.errors[:30], "errorCount": len(self.errors),
-                    "trash": len(self.read_manifest()), "canUpscale": self.upscaler is not None,
+                    "char": {**self.char, "groups": len(self.char_groups),
+                             "model": None if self.ccip is None else self.ccip.ready()},
+                    "trash": len(trash), "trashBytes": sum(self._size(x) for x in trash), "canUpscale": self.upscaler is not None,
                     "android": IS_ANDROID, "canAi": self.get_ai() is not None,
                     "gpu": bool(self.upscaler and self.upscaler.gpu()), "job": job}
 
     # ── 回收區 ──
+    def _size(self, item):
+        try:
+            return os.path.getsize(os.path.join(self.root, TRASH, item["trash"]))
+        except OSError:
+            return 0
+
     def trash_dir(self, root=None):
         d = os.path.join(root or self.root, TRASH)
         if os.path.islink(d):
@@ -1158,7 +1512,7 @@ class App:
         if not os.path.isdir(root):
             raise UserError("noFolder")
         with self.lock:
-            if self.scanning or (self.job and self.job["running"]):
+            if self.scanning or (self.job and self.job["running"]) or self.char["running"]:
                 raise UserError("busy")
             self.scanning, self.root, self.threshold = True, root, 14
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
@@ -1202,7 +1556,7 @@ class App:
         if model not in ("realcugan", "waifu2x") or scale not in (2, 4) or denoise not in ("off", "low", "high"):
             raise UserError("generic", detail="bad options")
         with self.lock:
-            if self.scanning or (self.job and self.job["running"]):
+            if self.scanning or (self.job and self.job["running"]) or self.char["running"]:
                 raise UserError("busy")
             items = [dict(self.by_id[int(i)]) for i in ids if int(i) in self.by_id]
             if not items:
@@ -1398,11 +1752,16 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 .upitem img{width:100%;height:100px;object-fit:contain;background:#8882;display:block}
 .upitem label{display:block;padding:4px 6px;font-size:12px}
 .result{font-size:13px;padding:4px 0;border-top:1px solid var(--line)}
+.chip.on{background:var(--acc);color:#fff}
+.faces{display:grid;grid-template-columns:repeat(auto-fill,minmax(80px,1fr));gap:6px;margin-top:10px}
+.faces img{width:100%;aspect-ratio:1;object-fit:cover;object-position:50% 20%;border-radius:8px;background:#8882;display:block;cursor:zoom-in}
+.opt>div{min-width:0;word-break:break-word}
 .empty{text-align:center;color:var(--dim);padding:28px 8px}
 [hidden]{display:none!important}
 </style></head><body>
 <header><button class="icon" id="back" hidden>←</button><h1 id="title"></h1><button class="icon" id="info" hidden aria-label="info">ⓘ︎</button><button class="icon" id="gear">⚙︎</button></header>
 <main>
+<div class="seg" id="modes" style="margin-bottom:12px"><button data-v="home" data-t="modeDup"></button><button data-v="chars" data-t="modeChar"></button></div>
 <section id="home">
 <div class="card" id="perm" hidden><b data-t="permTitle"></b>
 <p class="dim" style="margin:6px 0 12px" data-t="permText"></p>
@@ -1418,8 +1777,26 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 <div class="legend" id="legend" hidden><span><span class="tag keep" data-t="k_keep"></span> <span data-t="lg_keep"></span></span><span><span class="tag exact" data-t="k_exact"></span><span class="tag same" data-t="k_same"></span> <span data-t="lg_safe"></span></span><span><span class="tag variant" data-t="k_variantShort"></span><span class="tag similar" data-t="k_similar"></span><span class="tag rotated" data-t="k_rotated"></span> <span data-t="lg_check"></span></span></div>
 <details id="errs" hidden style="margin-top:6px"><summary class="dim"></summary><div class="dim"></div></details>
 <div class="row" id="trashRow" hidden style="margin-top:10px"><span id="trashN" style="flex:1"></span><button id="restore" data-t="restore"></button><button id="empty" class="danger" data-t="empty"></button></div></div>
+<div class="chips" id="filters" hidden style="margin:0 0 12px"><button class="chip" id="fSort"></button><button class="chip" id="fKind"></button><button class="chip" id="fDir"></button><button class="chip" id="fClear" data-t="fClear"></button></div>
 <div id="groups"></div>
 <div class="row" id="pager" hidden style="justify-content:center"><button id="prev" data-t="prev"></button><span id="pageN" class="dim"></span><button id="next" data-t="next"></button></div>
+</section>
+
+<section id="chars" hidden>
+<div class="card" id="cModel" hidden><h3 data-t="cModelTitle"></h3><div class="dim" id="cModelText" style="white-space:pre-line;word-break:normal"></div>
+<div class="dim" id="cModelMsg" style="margin-top:8px;white-space:pre-line"></div><progress id="cModelProg" hidden max="100" value="0" style="margin-top:8px"></progress>
+<div class="row end" style="margin-top:12px"><button id="cModelStop" hidden data-t="cancel"></button><button id="cModelGet" class="primary" data-t="cModelGet"></button></div></div>
+<div class="card" id="cPick" hidden><div class="dim" style="word-break:normal" data-t="cIntro"></div>
+<div class="label" style="margin-top:12px" data-t="cFolder"></div>
+<div class="row"><span id="cPath" style="flex:1;min-width:0;word-break:break-all"></span><button id="cBrowse" class="small" data-t="cChange"></button></div>
+<div class="label" style="margin-top:14px" data-t="cLevel"></div>
+<div class="seg" id="cLevel"><button data-v="strict" data-t="strict"></button><button data-v="normal" data-t="normal"></button><button data-v="loose" data-t="loose"></button></div>
+<div class="segHint" id="cLevelHint"></div>
+<div id="cMsg" style="margin-top:12px;white-space:pre-line" hidden></div><progress id="cProg" hidden style="margin-top:8px"></progress>
+<div class="row end" style="margin-top:12px"><button id="cStop" hidden data-t="cancel"></button><button id="cStart" class="primary" data-t="cStart"></button></div></div>
+<div id="cGroups"></div>
+<div class="row" id="cPager" hidden style="justify-content:center"><button id="cPrev" data-t="prev"></button><span id="cPageN" class="dim"></span><button id="cNext" data-t="next"></button></div>
+<div class="row" id="cDelRow" hidden style="justify-content:center;margin-top:16px"><button class="small" id="cModelDel" data-t="cModelDel"></button></div>
 </section>
 
 <section id="settings" hidden>
@@ -1474,10 +1851,13 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 <div class="row"><button id="vcmp" data-t="vcmp"></button><button id="vslide" data-t="vslide"></button><button id="vsel" data-t="vsel"></button><button id="vup" hidden data-t="vup"></button><button id="vclose" data-t="close"></button></div></div>
 <div id="fp" class="overlay" hidden><div class="box"><b data-t="pickFolder"></b><div class="dim" id="fpPath" style="margin:6px 0"></div><div class="dirs" id="fpDirs" style="flex:1;max-height:50vh"></div>
 <div class="row end" style="margin-top:12px"><button id="fpNo" data-t="cancel"></button><button id="fpYes" class="primary" data-t="chooseThis"></button></div></div></div>
+<div id="menu" class="overlay" hidden><div class="box"><b id="menuTitle" style="margin-bottom:10px"></b><div class="opts" id="menuOpts" style="overflow:auto"></div>
+<div class="row end" style="margin-top:12px"><button id="menuNo" data-t="cancel"></button></div></div></div>
 <div id="dlg" class="overlay" hidden><div class="box"><div id="dlgMsg"></div><div class="row end"><button id="dlgNo"></button><button id="dlgYes" class="primary"></button></div></div></div>
 <script>
 const I18N={
-'zh-Hant':{appName:'重複圖片清理',settings:'設定',permTitle:'需要檔案存取權限',permText:'為了讀取手機裡的圖片並把重複的移到回收區，請在系統設定中允許「所有檔案存取權」。',permBtn:'前往授權',
+'zh-Hant':{modeDup:'重複圖片',modeChar:'同一角色',s_title:'排序方式',s_save:'可省空間',s_saveHint:'可放心刪除的容量最多的排前面',s_size:'檔案大小',s_sizeHint:'整組容量最大的排前面',s_newest:'最新',s_newestHint:'最近加入或修改的排前面',s_oldest:'最舊',s_oldestHint:'最早的排前面',s_folder:'資料夾',s_folderHint:'依資料夾和檔名排列',f_kind:'類型',f_dir:'資料夾',f_all:'全部',f_root:'最上層',f_groups:'{n} 組',fClear:'清除篩選',noMatch:'沒有符合篩選條件的群組',filtered:'顯示 {n} / {all} 組',cModelTitle:'下載角色辨識模型',cModelText:'第一次使用需要下載 AI 模型（約 143 MB），建議使用 Wi-Fi。下載後辨識都在手機上進行，圖片不會上傳。\n模型是 deepghs 的 CCIP，直接從 HuggingFace 下載，採用 OpenRAIL 授權（含使用限制）。',cModelPc:'電腦版請先下載 deepghs/ccip_onnx 的 model_feat.onnx，放進 models/ccip 資料夾（詳見 README）。',cModelNone:'這個環境沒有安裝 onnxruntime，無法使用這個功能（詳見 README）。',cModelGet:'下載模型',cModelDel:'刪除角色模型（釋放 143 MB）',askModelDel:'刪除角色辨識模型？\n已經整理好的結果會留著，下次要用時再重新下載。',md_verifying:'下載完成，正在核對檔案…',md_error:'模型下載失敗：{m}',md_bg:'可以關螢幕或切到別的 App，下載會繼續',cIntro:'把同一個動漫角色的圖片排在一起，方便整理收藏；不會刪除或移動任何檔案。適合單人圖，多人合照和沒有角色的圖可能分不準。',cFolder:'要整理的資料夾',cChange:'更換',cLevel:'分組寬鬆度',cl_strict:'很確定是同一角色才放一起，同一角色可能拆成好幾組',cl_normal:'建議設定',cl_loose:'同一角色比較不會被拆開，但可能混進長得像的角色',cStart:'開始整理',ph_char:'辨識角色',ph_group:'分組中',c_eta:'約剩 {e}',c_first:'第一次需要比較久，可以關螢幕讓它跑；中途取消也會保留進度。',t_hour:'{h} 小時 {m} 分',c_done:'整理完成：共 {files} 張圖片，找到 {groups} 個角色群組',c_rest:'{n} 張沒有找到相同角色',c_failed:'{n} 張讀不了（已略過）',c_cancelled:'已取消。辨識過的圖片有記錄，下次會接著做。',c_error:'整理失敗：{error}',c_none:'沒有找到同一角色的圖片，可以改用「寬鬆」再試一次',cGroupN:'角色 {n}・{c} 張',cAll:'顯示全部 {n} 張',cLess:'收合',e_charModel:'角色模型無法使用，請重新下載',ue_badFile:'檔案不完整或內容不符，請重新下載',ue_inUse:'模型正在使用中，請先停止整理',trashClean:'回收區的檔案超過 30 天會自動永久刪除，那時才會真正釋放空間。',trashManual:'要到回收區按「永久刪除」後才會真正釋放空間。',
+ appName:'重複圖片清理',settings:'設定',permTitle:'需要檔案存取權限',permText:'為了讀取手機裡的圖片並把重複的移到回收區，請在系統設定中允許「所有檔案存取權」。',permBtn:'前往授權',
  folder:'要掃描的資料夾',pathPh:'選擇或輸入資料夾路徑',browse:'瀏覽',range:'相似範圍',strict:'嚴格',normal:'標準',loose:'寬鬆',cancel:'取消',scan:'開始掃描',ok:'確定',
  th_6:'只列出幾乎一模一樣的圖片，最不容易誤判',th_10:'建議設定：重複、低畫質版與明顯的差分都會列出',th_14:'連構圖相近的圖片也列出，需要自己多檢查',
  k_keep:'建議保留',k_exact:'完全相同',k_same:'同圖低畫質',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整體相似',k_rotated:'旋轉／鏡像',lg_keep:'依保留規則選出',lg_safe:'可放心刪',lg_check:'請自己確認',
@@ -1491,9 +1871,9 @@ const I18N={
  m_shareDone:'找到 {n} 張與「{name}」重複或相似的圖片',m_shareNone:'沒有找到與「{name}」相似的圖片',safe:'可放心清理：{n} 個，{size}',
  errsN:'{n} 個檔案讀不了（已略過）',trashN:'回收區：{n} 個檔案',
  needFolder:'請先選擇要掃描的資料夾',noSafe:'沒有可放心刪除的項目，差分和相似圖請自己判斷',
- askTrash:'把 {n} 個檔案移到回收區？\n之後可以全部還原。',askWhole:'注意：有 {n} 組「整組都被勾選」，移走後那幾組一張都不留。\n確定嗎？',stillMove:'仍要移走',
+ askTrash:'將刪除 {n} 張圖片，共 {size}。\n會先移到回收區，之後可以全部還原。',askWhole:'注意：有 {n} 組「整組都被勾選」，移走後那幾組一張都不留。\n確定嗎？',stillMove:'仍要移走',
  failedN:'{n} 個檔案沒有移動：',restored:'已還原 {n} 個檔案。',restSkip:'{n} 個因原位置有同名檔而留在回收區。',rescan:'請重新掃描以更新清單。',
- askEmpty:'永久刪除回收區內所有檔案？\n這個動作無法復原！',
+ askEmpty:'將永久刪除回收區的 {n} 個檔案，釋放 {size}。\n這個動作無法復原！',
  lowResAsk:'保留下來的圖片中，有 {n} 張解析度很低（例如 {ex}）。\n要進入超解析度模式放大嗎？',goUpscale:'前往超解析度',later:'稍後',
  u_checking:'正在檢查…',u_latest:'目前已是最新版本（{v}）',u_available:'有新版本 {v}（目前 {c}）',u_downloading:'下載中… {p}%',u_dlDetail:'{d} / {t}・{s}',u_eta:'約剩 {e}',u_measuring:'計算速度中…',u_paused_network:'等待網路連線，恢復後會自動繼續',u_paused_wifi:'等待 Wi-Fi 連線，連上後會自動繼續',u_paused_retry:'連線中斷，馬上自動重試',u_paused_other:'下載暫停中，稍後會自動繼續',u_bgHint:'可以關螢幕或切到別的 App，下載會繼續；完成後回到這裡就會開始安裝',t_min:'{m} 分 {s} 秒',t_sec:'{s} 秒',u_installing:'下載完成，請在系統視窗中按「安裝」',
  u_needPermission:'請允許本 App「安裝未知應用程式」，回來後再按一次「下載並安裝」',u_error:'更新失敗：{m}',u_browser:'已在新分頁開啟下載頁面',
@@ -1517,7 +1897,8 @@ const I18N={
  um_realcugan:'動漫圖效果通常較好（建議）',um_waifu2x:'較保守，線條較柔和',dnOff:'關',dnLow:'低',dnHigh:'高',
  upGpu:'使用手機 GPU 加速',upCpu:'這台裝置無法使用 GPU，會用 CPU 處理（較慢）',upCount:'已選 {n} / {t} 張',selectAll:'全選',upStart:'開始放大',
  upRunning:'處理中… {d} / {t}',upDone:'完成：成功 {ok} 張，失敗 {f} 張',upNone:'請至少選一張圖片',upOk:'✔ {name} → {out}',ph_hash:'比對檔案內容',aiDiff:'AI 判斷差分',aiDiffHint:'用動漫專用的 AI 模型，找出像素比對漏掉的差分（換表情、換姿勢、加字）；第一次掃描會比較慢，裁切過的圖不會判斷',autoScan:'充電時自動在背景掃描',autoScanHint:'只在充電且電量充足時執行，最多每 6 小時一次，掃描上次選的資料夾；下次打開 App 就能直接看到結果',cacheTitle:'掃描快取',cacheHint:'結果怪怪的（例如檔案改過卻沒重新分析）時可以清除；下次掃描會重新分析全部圖片',clearCache:'清除',askClearCache:'清除掃描快取？\n下次掃描會重新分析所有圖片，需要比較久。',cacheCleared:'已清除掃描快取'},
-'zh-Hans':{appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
+'zh-Hans':{modeDup:'重复图片',modeChar:'同一角色',s_title:'排序方式',s_save:'可省空间',s_saveHint:'可放心删除的容量最多的排前面',s_size:'文件大小',s_sizeHint:'整组容量最大的排前面',s_newest:'最新',s_newestHint:'最近加入或修改的排前面',s_oldest:'最旧',s_oldestHint:'最早的排前面',s_folder:'文件夹',s_folderHint:'按文件夹和文件名排列',f_kind:'类型',f_dir:'文件夹',f_all:'全部',f_root:'最上层',f_groups:'{n} 组',fClear:'清除筛选',noMatch:'没有符合筛选条件的群组',filtered:'显示 {n} / {all} 组',cModelTitle:'下载角色识别模型',cModelText:'第一次使用需要下载 AI 模型（约 143 MB），建议使用 Wi-Fi。下载后识别都在手机上进行，图片不会上传。\n模型是 deepghs 的 CCIP，直接从 HuggingFace 下载，采用 OpenRAIL 许可（含使用限制）。',cModelPc:'电脑版请先下载 deepghs/ccip_onnx 的 model_feat.onnx，放进 models/ccip 文件夹（详见 README）。',cModelNone:'这个环境没有安装 onnxruntime，无法使用这个功能（详见 README）。',cModelGet:'下载模型',cModelDel:'删除角色模型（释放 143 MB）',askModelDel:'删除角色识别模型？\n已经整理好的结果会留着，下次要用时再重新下载。',md_verifying:'下载完成，正在核对文件…',md_error:'模型下载失败：{m}',md_bg:'可以关屏幕或切到别的 App，下载会继续',cIntro:'把同一个动漫角色的图片排在一起，方便整理收藏；不会删除或移动任何文件。适合单人图，多人合照和没有角色的图可能分不准。',cFolder:'要整理的文件夹',cChange:'更换',cLevel:'分组宽松度',cl_strict:'很确定是同一角色才放一起，同一角色可能拆成好几组',cl_normal:'推荐设置',cl_loose:'同一角色比较不会被拆开，但可能混进长得像的角色',cStart:'开始整理',ph_char:'识别角色',ph_group:'分组中',c_eta:'约剩 {e}',c_first:'第一次需要比较久，可以关屏幕让它跑；中途取消也会保留进度。',t_hour:'{h} 小时 {m} 分',c_done:'整理完成：共 {files} 张图片，找到 {groups} 个角色群组',c_rest:'{n} 张没有找到相同角色',c_failed:'{n} 张无法读取（已跳过）',c_cancelled:'已取消。识别过的图片有记录，下次会接着做。',c_error:'整理失败：{error}',c_none:'没有找到同一角色的图片，可以改用“宽松”再试一次',cGroupN:'角色 {n}・{c} 张',cAll:'显示全部 {n} 张',cLess:'收起',e_charModel:'角色模型无法使用，请重新下载',ue_badFile:'文件不完整或内容不符，请重新下载',ue_inUse:'模型正在使用中，请先停止整理',trashClean:'回收区的文件超过 30 天会自动永久删除，那时才会真正释放空间。',trashManual:'要到回收区点“永久删除”后才会真正释放空间。',
+ appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
  folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
  th_6:'只列出几乎一模一样的图片，最不容易误判',th_10:'推荐设置：重复、低画质版与明显的差分都会列出',th_14:'连构图相近的图片也列出，需要自己多检查',
  k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',k_rotated:'旋转／镜像',lg_keep:'按保留规则选出',lg_safe:'可放心删',lg_check:'请自己确认',
@@ -1531,9 +1912,9 @@ const I18N={
  m_shareDone:'找到 {n} 张与“{name}”重复或相似的图片',m_shareNone:'没有找到与“{name}”相似的图片',safe:'可放心清理：{n} 个，{size}',
  errsN:'{n} 个文件无法读取（已跳过）',trashN:'回收区：{n} 个文件',
  needFolder:'请先选择要扫描的文件夹',noSafe:'没有可放心删除的项目，差分和相似图请自己判断',
- askTrash:'把 {n} 个文件移到回收区？\n之后可以全部还原。',askWhole:'注意：有 {n} 组“整组都被勾选”，移走后那几组一张都不留。\n确定吗？',stillMove:'仍要移走',
+ askTrash:'将删除 {n} 张图片，共 {size}。\n会先移到回收区，之后可以全部还原。',askWhole:'注意：有 {n} 组“整组都被勾选”，移走后那几组一张都不留。\n确定吗？',stillMove:'仍要移走',
  failedN:'{n} 个文件没有移动：',restored:'已还原 {n} 个文件。',restSkip:'{n} 个因原位置有同名文件而留在回收区。',rescan:'请重新扫描以更新列表。',
- askEmpty:'永久删除回收区内所有文件？\n此操作无法撤销！',
+ askEmpty:'将永久删除回收区的 {n} 个文件，释放 {size}。\n此操作无法撤销！',
  lowResAsk:'保留下来的图片中，有 {n} 张分辨率很低（例如 {ex}）。\n要进入超分辨率模式放大吗？',goUpscale:'前往超分辨率',later:'稍后',
  u_checking:'正在检查…',u_latest:'当前已是最新版本（{v}）',u_available:'有新版本 {v}（当前 {c}）',u_downloading:'下载中… {p}%',u_dlDetail:'{d} / {t}・{s}',u_eta:'约剩 {e}',u_measuring:'正在计算速度…',u_paused_network:'等待网络连接，恢复后会自动继续',u_paused_wifi:'等待 Wi-Fi 连接，连上后会自动继续',u_paused_retry:'连接中断，马上自动重试',u_paused_other:'下载已暂停，稍后会自动继续',u_bgHint:'可以关屏幕或切到别的 App，下载会继续；完成后回到这里就会开始安装',t_min:'{m} 分 {s} 秒',t_sec:'{s} 秒',u_installing:'下载完成，请在系统窗口中点击“安装”',
  u_needPermission:'请允许本 App“安装未知应用”，返回后再点一次“下载并安装”',u_error:'更新失败：{m}',u_browser:'已在新标签页打开下载页面',
@@ -1557,7 +1938,8 @@ const I18N={
  um_realcugan:'动漫图效果通常较好（推荐）',um_waifu2x:'较保守，线条较柔和',dnOff:'关',dnLow:'低',dnHigh:'高',
  upGpu:'使用手机 GPU 加速',upCpu:'这台设备无法使用 GPU，会用 CPU 处理（较慢）',upCount:'已选 {n} / {t} 张',selectAll:'全选',upStart:'开始放大',
  upRunning:'处理中… {d} / {t}',upDone:'完成：成功 {ok} 张，失败 {f} 张',upNone:'请至少选一张图片',upOk:'✔ {name} → {out}',ph_hash:'比对文件内容',aiDiff:'AI 判断差分',aiDiffHint:'用动漫专用的 AI 模型，找出像素比对漏掉的差分（换表情、换姿势、加字）；第一次扫描会比较慢，裁切过的图不会判断',autoScan:'充电时自动在后台扫描',autoScanHint:'只在充电且电量充足时执行，最多每 6 小时一次，扫描上次选的文件夹；下次打开 App 就能直接看到结果',cacheTitle:'扫描缓存',cacheHint:'结果不对劲（例如文件改过却没重新分析）时可以清除；下次扫描会重新分析全部图片',clearCache:'清除',askClearCache:'清除扫描缓存？\n下次扫描会重新分析所有图片，需要比较久。',cacheCleared:'已清除扫描缓存'},
-'en':{appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
+'en':{modeDup:'Duplicates',modeChar:'Same character',s_title:'Sort by',s_save:'Space to free',s_saveHint:'Groups with the most safely removable data first',s_size:'File size',s_sizeHint:'Largest groups first',s_newest:'Newest',s_newestHint:'Most recently added or changed first',s_oldest:'Oldest',s_oldestHint:'Earliest first',s_folder:'Folder',s_folderHint:'By folder and file name',f_kind:'Type',f_dir:'Folder',f_all:'All',f_root:'Top level',f_groups:'{n} groups',fClear:'Clear filters',noMatch:'No groups match the filters',filtered:'Showing {n} of {all} groups',cModelTitle:'Download the character model',cModelText:'The first use needs an AI model (about 143 MB). Wi-Fi is recommended. Everything then runs on your phone and no images are uploaded.\nThe model is CCIP by deepghs, downloaded directly from HuggingFace under an OpenRAIL license (with use restrictions).',cModelPc:'On a computer, download model_feat.onnx from deepghs/ccip_onnx and put it in the models/ccip folder (see the README).',cModelNone:'onnxruntime is not installed, so this feature is unavailable (see the README).',cModelGet:'Download model',cModelDel:'Delete character model (frees 143 MB)',askModelDel:'Delete the character model?\nExisting results are kept. You can download it again later.',md_verifying:'Downloaded, checking the file…',md_error:'Model download failed: {m}',md_bg:'You can turn off the screen or switch apps; the download continues',cIntro:'Puts images of the same anime character together to help you organize your collection. No files are deleted or moved. Works best with one character per image; group pictures and images without characters may be grouped wrongly.',cFolder:'Folder to organize',cChange:'Change',cLevel:'Grouping',cl_strict:'Only groups images that are clearly the same character; one character may be split into several groups',cl_normal:'Recommended',cl_loose:'Splits characters less often, but may mix in similar-looking ones',cStart:'Start',ph_char:'Recognizing characters',ph_group:'Grouping',c_eta:'about {e} left',c_first:'The first run takes a while. You can turn off the screen; progress is kept even if you cancel.',t_hour:'{h} h {m} min',c_done:'Done: {files} images, {groups} character groups',c_rest:'{n} images had no match',c_failed:'{n} images could not be read (skipped)',c_cancelled:'Cancelled. Recognized images are remembered, so the next run continues from here.',c_error:'Failed: {error}',c_none:'No matching characters found. Try "Loose".',cGroupN:'Character {n} · {c} images',cAll:'Show all {n}',cLess:'Show less',e_charModel:'The character model is unavailable. Please download it again',ue_badFile:'The file is incomplete or does not match. Please download it again',ue_inUse:'The model is in use. Stop the current run first',trashClean:'Files are deleted permanently after 30 days in the trash; space is freed then.',trashManual:'Space is freed only after you use "Delete permanently" in the trash.',
+ appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
  folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
  th_6:'Only near-identical images; fewest false matches',th_10:'Recommended: duplicates, lower-quality copies and clear variants',th_14:'Also lists images with similar composition; review carefully',
  k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',k_rotated:'Rotated / mirrored',lg_keep:'chosen by keep rule',lg_safe:'safe to delete',lg_check:'check yourself',
@@ -1571,9 +1953,9 @@ const I18N={
  m_shareDone:'Found {n} images duplicating or similar to "{name}"',m_shareNone:'No images similar to "{name}" were found',safe:'Safe to clean: {n} files, {size}',
  errsN:'{n} files could not be read (skipped)',trashN:'Trash: {n} files',
  needFolder:'Please choose a folder to scan first',noSafe:'Nothing is safe to delete automatically; please review variants and similar images yourself',
- askTrash:'Move {n} files to the trash folder?\nYou can restore them later.',askWhole:'Warning: in {n} groups every image is selected, so nothing will be left in those groups.\nContinue?',stillMove:'Move anyway',
+ askTrash:'Delete {n} images, {size} in total?\nThey go to the trash folder first, and you can restore them.',askWhole:'Warning: in {n} groups every image is selected, so nothing will be left in those groups.\nContinue?',stillMove:'Move anyway',
  failedN:'{n} files were not moved:',restored:'Restored {n} files.',restSkip:'{n} stayed in the trash because a file with the same name already exists.',rescan:'Please scan again to refresh the list.',
- askEmpty:'Permanently delete everything in the trash folder?\nThis cannot be undone!',
+ askEmpty:'Permanently delete {n} files in the trash and free {size}?\nThis cannot be undone!',
  lowResAsk:'{n} of the images you kept have a low resolution (e.g. {ex}).\nOpen super-resolution to upscale them?',goUpscale:'Open super-resolution',later:'Later',
  u_checking:'Checking…',u_latest:'You have the latest version ({v})',u_available:'New version {v} available (current {c})',u_downloading:'Downloading… {p}%',u_dlDetail:'{d} / {t} · {s}',u_eta:'about {e} left',u_measuring:'Measuring speed…',u_paused_network:'Waiting for a network connection; it will resume automatically',u_paused_wifi:'Waiting for Wi-Fi; it will resume automatically',u_paused_retry:'Connection lost, retrying shortly',u_paused_other:'Download paused; it will resume automatically',u_bgHint:'You can turn off the screen or switch apps; the download continues. Come back here when it finishes to install.',t_min:'{m} min {s} s',t_sec:'{s} s',u_installing:'Downloaded. Tap "Install" in the system dialog.',
  u_needPermission:'Please allow this app to "install unknown apps", then come back and tap "Download & install" again',u_error:'Update failed: {m}',u_browser:'Opened the download page in a new tab',
@@ -1601,7 +1983,7 @@ const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelecto
 const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar',rotated:'k_rotated'};
 const RULES=['resolution','size','oldest','newest'],CELL={s:'104px',m:'150px',l:'220px'};
 let L='zh-Hant',langLoaded=false,sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,
- stateCache={},lastUpd=null,chipData=[],cfg={},upItems=[],upSel=new Set(),upOpt={model:'realcugan',scale:2,denoise:'low'},jobWasRunning=false,fpResolve=null,fpPath='';
+ stateCache={},lastUpd=null,chipData=[],cfg={},upItems=[],upSel=new Set(),upOpt={model:'realcugan',scale:2,denoise:'low'},jobWasRunning=false,fpResolve=null,fpPath='',menuResolve=null,groupInfo={},cPage=0,cTotal=0,cLast=false,cDir='',lastModel=null;
 function detectLang(){const n=(navigator.language||'').toLowerCase();if(n.startsWith('zh'))return /cn|sg|hans/.test(n)?'zh-Hans':'zh-Hant';return n?'en':'zh-Hant'}
 function t(k,a){let s=(I18N[L]&&I18N[L][k])||I18N['zh-Hant'][k]||k;if(a)for(const x in a)s=s.split('{'+x+'}').join(a[x]);return s}
 const mb=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GB':(n/1048576).toFixed(n<10485760?2:1)+' MB';
@@ -1620,15 +2002,15 @@ const scanMedia=list=>{if(APP&&list&&list.length)try{APP.mediaScan(JSON.stringif
 function segPaint(box,val){for(const b of box.querySelectorAll('button'))b.classList.toggle('on',(b.dataset.v||b.dataset.lang)===String(val))}
 function fmtDate(sec){try{return new Date(sec*1000).toLocaleString(L==='en'?'en':L==='zh-Hans'?'zh-CN':'zh-TW',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}catch(e){return ''}}
 // ── 頁面切換 ──
-let current='home';
-function show(name){current=name;for(const s of ['home','settings','upscale','about'])$('#'+s).hidden=s!==name;$('#gear').hidden=name!=='home';$('#back').hidden=name==='home';
+let current='home',homeTab='home';
+function show(name){current=name;for(const s of ['home','chars','settings','upscale','about'])$('#'+s).hidden=s!==name;const top=name==='home'||name==='chars';if(top)homeTab=name;$('#gear').hidden=!top;$('#back').hidden=top;$('#modes').hidden=!top;segPaint($('#modes'),name);
  $('#info').hidden=name!=='settings';
- $('#title').textContent=name==='home'?t('appName'):name==='settings'?t('settings'):name==='about'?t('about'):t('upTitle');
- $('#bar').hidden=name!=='home'||!stateCache.groups||stateCache.scanning;scrollTo(0,0);if(name==='settings')paintSettings();if(name==='upscale')paintUpscale()}
+ $('#title').textContent=top?t('appName'):name==='settings'?t('settings'):name==='about'?t('about'):t('upTitle');
+ $('#bar').hidden=name!=='home'||!stateCache.groups||stateCache.scanning;scrollTo(0,0);if(name==='settings')paintSettings();if(name==='upscale')paintUpscale();if(name==='chars')paintChars()}
 // ── 語言 ──
 function applyLang(){document.documentElement.lang=L;for(const e of document.querySelectorAll('[data-t]'))e.textContent=t(e.dataset.t);
  $('#path').placeholder=t('pathPh');document.title=t('appName');show(current);segPaint($('#langs'),L);
- paintChips();paintSel();paintThreshold();if(lastUpd)paintUpdate(lastUpd);if(stateCache.version)paintState(stateCache);if(files.size)run(loadGroups)();if(view&&!$('#view').hidden)paintView()}
+ paintChips();paintSel();paintThreshold();if(lastUpd)paintUpdate(lastUpd);if(stateCache.version)paintState(stateCache);if(files.size)run(loadGroups)();if(cTotal)run(loadChars)();if(view&&!$('#view').hidden)paintView()}
 async function setLang(l){L=l;applyLang();if(APP)try{APP.setLanguage(l)}catch(e){}await saveSetting({lang:l})}
 async function saveSetting(patch){const prev=!!cfg.autoScan;cfg=await api('/api/settings',patch);stateCache.settings=cfg;applyCfg();
  if(APP&&APP.setAutoScan&&prev!==!!cfg.autoScan)try{APP.setAutoScan(!!cfg.autoScan)}catch(e){}}
@@ -1648,6 +2030,12 @@ async function fpGo(p){const d=await api('/api/ls?path='+encodeURIComponent(p));
  for(const x of d.dirs)box.append(el('button',{textContent:'📁 '+x.name,onclick:run(()=>fpGo(x.path))}));
  if(!d.dirs.length)box.append(el('div',{className:'empty',textContent:t('noSub')}))}
 function pickFolder(start){return new Promise(async r=>{fpResolve=r;$('#fp').hidden=false;try{await fpGo(start||'')}catch(e){await fpGo('')}})}
+// 選單視窗：傳回選到的值，取消則為 undefined
+function choose(title,list,cur){return new Promise(r=>{if(menuResolve)menuResolve();menuResolve=r;$('#menuTitle').textContent=title;
+ $('#menuOpts').replaceChildren(...list.map(x=>el('button',{className:'opt'+(x.v===cur?' on':''),onclick:()=>closeMenu(x.v)},el('span',{className:'dot'}),
+  el('div',null,el('div',{textContent:x.name}),...(x.hint?[el('div',{className:'dim',textContent:x.hint})]:[])))));$('#menu').hidden=false;
+ const on=$('#menuOpts .on');if(on)on.scrollIntoView({block:'nearest'})})}
+function closeMenu(v){$('#menu').hidden=true;const r=menuResolve;menuResolve=null;if(r)r(v)}
 function closeFp(v){$('#fp').hidden=true;const r=fpResolve;fpResolve=null;if(r)r(v)}
 // ── 勾選與檢視 ──
 function paintSel(){let n=0;for(const s of sel.values())n+=s;$('#sel').textContent=sel.size?t('selN',{n:sel.size,size:mb(n)}):t('selNone');$('#trash').disabled=!sel.size;
@@ -1656,19 +2044,19 @@ function toggle(f,on){if(on===undefined)on=!sel.has(f.id);on?sel.set(f.id,f.size
 function openView(f){view={f,alt:false,slide:false,x:50};$('#view').hidden=false;paintView()}
 function paintView(){const ref=files.get(view.f.partner),f=view.alt&&ref?ref:view.f;
  $('#vinfo').textContent=view.slide&&ref?`${t('thisOne')}：${view.f.w}×${view.f.h}　${t('refOne')}：${ref.w}×${ref.h}\n${view.f.rel}`
-  :`${view.alt?t('compare'):''}${t(KIND[f.kind])}　${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
+  :`${view.alt?t('compare'):''}${f.char?'':t(KIND[f.kind])+'　'}${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
  $('#vsingle').hidden=view.slide;$('#vcmpBox').hidden=!view.slide;
  if(view.slide&&ref){$('#vA').src=src('full',view.f.id);$('#vB').src=src('full',ref.id);paintSlide()}else $('#vsingle').src=src('full',f.id);
  $('#vcmp').hidden=!ref||view.slide;$('#vslide').hidden=!ref;$('#vslide').textContent=view.slide?t('vsingle'):t('vslide');
- $('#vup').hidden=!stateCache.canUpscale||view.slide}
+ $('#vup').hidden=!stateCache.canUpscale||view.slide||!!f.char;$('#vsel').hidden=!!f.char}
 function paintSlide(){const x=view.x;$('#vB').style.clipPath=`inset(0 0 0 ${x}%)`;$('#vline').style.left=x+'%';$('#vknob').style.left=x+'%'}
 function slideAt(e){const r=$('#vcmpBox').getBoundingClientRect();view.x=Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100));paintSlide()}
 {const box=$('#vcmpBox');let drag=false;box.addEventListener('pointerdown',e=>{drag=true;box.setPointerCapture(e.pointerId);slideAt(e)});
  box.addEventListener('pointermove',e=>{if(drag)slideAt(e)});box.addEventListener('pointerup',()=>drag=false);box.addEventListener('pointercancel',()=>drag=false)}
-async function loadGroups(){const d=await api(`/api/groups?offset=${page*PER}&limit=${PER}`);total=d.total;
+async function loadGroups(){const d=await api(`/api/groups?offset=${page*PER}&limit=${PER}`);total=d.total;groupInfo=d;paintFilters();
  if(page&&page*PER>=total){page=Math.max(0,Math.ceil(total/PER)-1);return loadGroups()}
  files=new Map();const box=$('#groups');box.replaceChildren();
- if(!total&&['done','loaded'].includes(stateCache.message))box.append(el('div',{className:'card empty',textContent:t('noDup')}));
+ if(!total&&['done','loaded'].includes(stateCache.message))box.append(el('div',{className:'card empty',textContent:t(d.all?'noMatch':'noDup')}));
  d.groups.forEach((g,i)=>{const grid=el('div',{className:'grid'});const pos=new Map(g.files.map((f,k)=>[f.id,k+1]));
   g.files.forEach((f,k)=>{f.partner=f.ref_id||(g.files.find(x=>x.ref_id===f.id)||{}).id;files.set(f.id,f);const cb=el('input',{type:'checkbox',onchange:e=>toggle(f,e.target.checked)});
    const ref=f.ref_id&&pos.has(f.ref_id)?t('refN',{n:pos.get(f.ref_id)}):'';
@@ -1678,6 +2066,44 @@ async function loadGroups(){const d=await api(`/api/groups?offset=${page*PER}&li
   box.append(el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:t('groupN',{n:page*PER+i+1,c:g.files.length}),style:'flex:1'}),
    el('button',{textContent:t('notDup'),className:'small',hidden:g.files.every(f=>f.kind==='keep'||f.kind==='exact'),onclick:run(async()=>{await api('/api/ignore',{gid:g.gid});for(const f of g.files)sel.delete(f.id);await refresh()})})),grid))});
  $('#pager').hidden=total<=PER;$('#pageN').textContent=`${page+1} / ${Math.max(1,Math.ceil(total/PER))}`;$('#prev').disabled=!page;$('#next').disabled=(page+1)*PER>=total;paintSel()}
+// ── 排序與篩選 ──
+function dirName(d){return d==='.'?t('f_root'):d}
+function paintFilters(){const g=groupInfo,k=g.kind||'all',d=g.dir||'';$('#filters').hidden=!g.all||!!stateCache.scanning;
+ $('#fSort').textContent='⇅ '+t('s_'+(cfg.sortBy||'save'));
+ $('#fKind').textContent=t('f_kind')+(k==='all'?'':'：'+t(KIND[k]))+' ▾';$('#fKind').classList.toggle('on',k!=='all');
+ $('#fDir').textContent=t('f_dir')+(d?'：'+dirName(d):'')+' ▾';$('#fDir').classList.toggle('on',!!d);
+ $('#fClear').hidden=k==='all'&&!d;$('#fClear').textContent=t('fClear')+'（'+t('filtered',{n:g.total,all:g.all})+'）'}
+// 篩選改變時清掉勾選，避免刪到現在看不見的圖片；只改排序則保留
+async function setView(patch){if('filterKind' in patch||'filterDir' in patch)sel.clear();page=0;await saveSetting(patch);await loadGroups()}
+// ── 找同一個角色 ──
+function fmtLong(sec){return sec>=3600?t('t_hour',{h:Math.floor(sec/3600),m:Math.floor(sec%3600/60)}):fmtDur(sec)}
+function charDir(){return cDir||(stateCache.char&&stateCache.char.root)||$('#path').value.trim()||stateCache.root||''}
+function paintChars(){const c=stateCache.char;if(!c)return;const has=c.model===true;
+ $('#cModel').hidden=has;$('#cPick').hidden=!has;$('#cDelRow').hidden=!has||c.running||!(APP&&APP.deleteModel);paintModel();
+ $('#cPath').textContent=charDir()||t('noneYet');segPaint($('#cLevel'),cfg.charLevel||'normal');$('#cLevelHint').textContent=t('cl_'+(cfg.charLevel||'normal'));
+ for(const b of [...document.querySelectorAll('#cLevel button'),$('#cBrowse')])b.disabled=c.running;
+ $('#cStart').hidden=c.running;$('#cStop').hidden=!c.running;$('#cProg').hidden=!c.running;
+ if(c.total){$('#cProg').max=c.total;$('#cProg').value=c.done}else $('#cProg').removeAttribute('value');
+ const a=c.args||{};let m='';
+ if(c.running)m=`${t('ph_'+c.phase)}… ${c.total?c.done+' / '+c.total:''}`+(c.eta!=null&&c.phase==='char'?'・'+t('c_eta',{e:fmtLong(c.eta)}):'')+(c.phase==='char'||c.phase==='analyze'?'\n'+t('c_first'):'');
+ else if(c.message==='done')m=(c.groups?t('c_done',{files:a.files,groups:c.groups}):t('c_none'))+(a.rest?'\n'+t('c_rest',{n:a.rest}):'')+(a.failed?'\n'+t('c_failed',{n:a.failed}):'');
+ else if(c.message==='cancelled')m=t('c_cancelled');else if(c.message==='failed')m=t('c_error',{error:a.code?t('e_'+a.code):a.error});
+ $('#cMsg').textContent=m;$('#cMsg').hidden=!m}
+function paintModel(){const c=stateCache.char||{},d=lastModel||{state:'idle'},app=!!(APP&&APP.downloadModel),dl=d.state==='downloading',busy=dl||d.state==='verifying';
+ $('#cModelText').textContent=app?t('cModelText'):t(c.model===null?'cModelNone':'cModelPc');$('#cModelGet').hidden=!app||busy;$('#cModelStop').hidden=!dl;
+ $('#cModelProg').hidden=!busy;if(dl)$('#cModelProg').value=d.percent||0;else $('#cModelProg').removeAttribute('value');
+ $('#cModelMsg').textContent=dl?dlText(d)+'\n'+t('md_bg'):d.state==='verifying'?t('md_verifying'):d.state==='error'?t('md_error',{m:t('ue_'+(d.code||'unknown'),{d:d.detail||''})}):''}
+async function onModel(d){lastModel=d;if(d.state==='error'&&d.code==='inUse')tell(t('ue_inUse'));if(d.state==='ready'||d.state==='idle')await poll();if(current==='chars')paintChars()}
+function faceImg(f){return el('img',{src:src('thumb',f.id),loading:'lazy',alt:f.rel,onclick:()=>{files.set(f.id,f);openView(f)}})}
+async function loadChars(){const d=await api(`/api/chars?offset=${cPage*PER}&limit=${PER}`);cTotal=d.total;
+ if(cPage&&cPage*PER>=cTotal){cPage=Math.max(0,Math.ceil(cTotal/PER)-1);return loadChars()}
+ $('#cGroups').replaceChildren(...d.groups.filter(g=>g.count).map(g=>{const grid=el('div',{className:'faces'},...g.files.map(f=>faceImg({...f,char:true})));
+  const more=el('button',{className:'small',hidden:g.count<=g.files.length});let open=false;more.textContent=t('cAll',{n:g.count});
+  more.onclick=run(async()=>{open=!open;const list=open?(await api('/api/chars/group?index='+g.index)).files:g.files;
+   grid.replaceChildren(...list.map(f=>faceImg({...f,char:true})));more.textContent=open?t('cLess'):t('cAll',{n:g.count})});
+  return el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:t('cGroupN',{n:g.index+1,c:g.count}),style:'flex:1'}),more),grid)}));
+ $('#cPager').hidden=cTotal<=PER;$('#cPageN').textContent=`${cPage+1} / ${Math.max(1,Math.ceil(cTotal/PER))}`;$('#cPrev').disabled=!cPage;$('#cNext').disabled=(cPage+1)*PER>=cTotal}
+async function startChars(){const p=charDir();if(!p)return tell(t('needFolder'));await api('/api/chars',{path:p});cPage=0;cLast=true;$('#cGroups').replaceChildren();$('#cPager').hidden=true;await poll()}
 // ── 狀態 ──
 function paintState(s){$('#ver').textContent=APP?APP.version():s.version;
  $('#status').hidden=!s.root;$('#cancel').hidden=!s.scanning||s.phase==='load';$('#scan').disabled=s.scanning;$('#prog').hidden=!s.scanning;
@@ -1687,15 +2113,17 @@ function paintState(s){$('#ver').textContent=APP?APP.version():s.version;
  if(s.total){$('#prog').max=s.total;$('#prog').value=s.done}else $('#prog').removeAttribute('value');
  $('#errs').hidden=!s.errorCount;$('#errs summary').textContent=t('errsN',{n:s.errorCount});$('#errs div').textContent=s.errors.map(e=>e.rel+'：'+(e.code?t('e_'+e.code):e.error)).join('；');
  $('#trashRow').hidden=s.scanning||!s.trash;$('#trashN').textContent=t('trashN',{n:s.trash});
- $('#bar').hidden=s.scanning||!s.groups||current!=='home';if(current==='settings')paintStats();if(current==='upscale')paintJob()}
+ $('#bar').hidden=s.scanning||!s.groups||current!=='home';if(current==='settings')paintStats();if(current==='upscale')paintJob();if(current==='chars')paintChars()}
 async function poll(){const s=await api('/api/state');stateCache=s;releases=s.releases;cfg=s.settings;
  if(!langLoaded){langLoaded=true;L=cfg.lang||detectLang();applyCfg();applyLang();if(APP)try{APP.setLanguage(L)}catch(e){}}
  if(s.root&&!$('#path').value)$('#path').value=s.root;paintState(s);
- const working=s.scanning||!!(s.job&&s.job.running);
+ const working=s.scanning||!!(s.job&&s.job.running)||s.char.running;
  if(APP&&working!==busy){busy=working;try{APP.setBusy(busy)}catch(e){}}
  if(s.job&&!s.job.running&&jobWasRunning){jobWasRunning=false;scanMedia(s.job.changed)}
  if(s.job&&s.job.running)jobWasRunning=true;
- clearTimeout(timer);if(working)timer=setTimeout(run(poll),700);else if(last||!$('#groups').childElementCount)await loadGroups();last=s.scanning}
+ clearTimeout(timer);if(working)timer=setTimeout(run(poll),700);
+ if(s.scanning)$('#filters').hidden=true;else if(last||!$('#groups').childElementCount)await loadGroups();last=s.scanning;
+ if(!s.char.running&&(cLast||(s.char.groups&&!$('#cGroups').childElementCount)))await loadChars();cLast=s.char.running}
 async function refresh(){await poll();await loadGroups()}
 function checkPerm(){if(!APP)return true;const ok=APP.hasStorage();$('#perm').hidden=ok;$('#pick').hidden=!ok;if(ok&&!chipData.length)run(loadChips)();return ok}
 // ── 設定頁 ──
@@ -1725,15 +2153,15 @@ function paintJob(){const j=stateCache.job;const running=!!(j&&j.running);$('#up
 // ── 更新 ──
 function fmtMB(b){return (b/1048576).toFixed(b>=104857600?0:1)+' MB'}
 function fmtDur(sec){sec=Math.max(1,Math.round(sec));return sec>=60?t('t_min',{m:Math.floor(sec/60),s:sec%60}):t('t_sec',{s:sec})}
+function dlText(d){let m=t('u_downloading',{p:d.percent||0});if(!(d.total>0))return m;
+ const sp=d.paused?t('u_paused_'+(d.pauseReason||'other')):d.speed>=0?fmtMB(d.speed)+'/s':t('u_measuring');m+='\n'+t('u_dlDetail',{d:fmtMB(d.done),t:fmtMB(d.total),s:sp});
+ return !d.paused&&d.speed>0?m+'\n'+t('u_eta',{e:fmtDur((d.total-d.done)/d.speed)}):m}
 function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='downloading';$('#upd').disabled=['checking','downloading'].includes(d.state);
  $('#inst').hidden=!['available','needPermission','error'].includes(d.state)||!d.canInstall;$('#inst').disabled=false;
  let m='';
  if(d.state==='checking')m=t('u_checking');else if(d.state==='latest')m=t('u_latest',{v:d.latest||''});
  else if(d.state==='available')m=t('u_available',{v:d.latest,c:d.current})+(d.notes?'\n'+d.notes:'');
- else if(d.state==='downloading'){m=t('u_downloading',{p:d.percent||0});p.value=d.percent||0;
-  if(d.total>0){const sp=d.paused?t('u_paused_'+(d.pauseReason||'other')):d.speed>=0?fmtMB(d.speed)+'/s':t('u_measuring');
-   m+='\n'+t('u_dlDetail',{d:fmtMB(d.done),t:fmtMB(d.total),s:sp});
-   if(!d.paused&&d.speed>0)m+='\n'+t('u_eta',{e:fmtDur((d.total-d.done)/d.speed)})}
+ else if(d.state==='downloading'){m=dlText(d);p.value=d.percent||0;
   m+='\n'+t('u_bgHint')}
  else if(d.state==='installing')m=t('u_installing');else if(d.state==='needPermission')m=t('u_needPermission');
  else if(d.state==='error')m=t('u_error',{m:t('ue_'+(d.code||'unknown'),{d:d.detail||''})});
@@ -1741,14 +2169,27 @@ function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='down
 // ── 分享進來的圖片 ──
 async function handleShare(path){if(!path)return;show('home');const root=$('#path').value.trim()||stateCache.root||'/storage/emulated/0';
  $('#path').value=root;sel.clear();page=0;$('#groups').replaceChildren();last=true;await api('/api/share',{path,root});await poll()}
-window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='resume'){checkPerm();run(poll)()}if(name==='share')run(handleShare)(d&&d.path)};
-window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#fp').hidden){closeFp(null);return true}
+window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='model')run(onModel)(d||{});if(name==='resume'){checkPerm();run(poll)()}if(name==='share')run(handleShare)(d&&d.path)};
+window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#menu').hidden){closeMenu();return true}if(!$('#fp').hidden){closeFp(null);return true}
  if(!$('#view').hidden){if(view&&view.slide){view.slide=false;paintView();return true}$('#view').hidden=true;return true}
- if(current!=='home'){show(current==='about'?'settings':'home');return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
+ if(current!=='home'){show(current==='about'?'settings':current==='chars'||current==='upscale'?'home':homeTab);return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
 // ── 按鈕 ──
 $('#dlgYes').onclick=()=>closeDlg(true);$('#dlgNo').onclick=()=>closeDlg(false);
 $('#fpYes').onclick=()=>closeFp(fpPath);$('#fpNo').onclick=()=>closeFp(null);
-$('#gear').onclick=()=>show('settings');$('#info').onclick=()=>show('about');$('#back').onclick=()=>show(current==='about'?'settings':'home');
+$('#gear').onclick=()=>show('settings');$('#info').onclick=()=>show('about');$('#back').onclick=()=>show(current==='about'?'settings':current==='upscale'?'home':homeTab);
+for(const b of document.querySelectorAll('#modes button'))b.onclick=()=>show(b.dataset.v);
+$('#menuNo').onclick=()=>closeMenu();
+$('#fSort').onclick=run(async()=>{const v=await choose(t('s_title'),['save','size','newest','oldest','folder'].map(k=>({v:k,name:t('s_'+k),hint:t('s_'+k+'Hint')})),cfg.sortBy);if(v)await setView({sortBy:v})});
+$('#fKind').onclick=run(async()=>{const v=await choose(t('f_kind'),['all','exact','same','variant','similar','rotated'].map(k=>({v:k,name:k==='all'?t('f_all'):t(KIND[k])})),groupInfo.kind);if(v)await setView({filterKind:v})});
+$('#fDir').onclick=run(async()=>{const d=await api('/api/dirs');const v=await choose(t('f_dir'),[{v:'',name:t('f_all')},...d.dirs.map(x=>({v:x.path,name:dirName(x.path),hint:t('f_groups',{n:x.groups})}))],groupInfo.dir);if(v!==undefined)await setView({filterDir:v})});
+$('#fClear').onclick=run(()=>setView({filterKind:'all',filterDir:''}));
+$('#cBrowse').onclick=run(async()=>{const p=await pickFolder(charDir());if(p){cDir=p;paintChars()}});
+for(const b of document.querySelectorAll('#cLevel button'))b.onclick=run(async()=>{if(b.dataset.v===cfg.charLevel)return;await saveSetting({charLevel:b.dataset.v});paintChars();
+ const c=stateCache.char;if(c.message==='done'&&c.root===charDir())await startChars()});
+$('#cStart').onclick=run(startChars);$('#cStop').onclick=run(()=>api('/api/chars/cancel',{}));
+$('#cPrev').onclick=run(async()=>{cPage--;await loadChars();scrollTo(0,0)});$('#cNext').onclick=run(async()=>{cPage++;await loadChars();scrollTo(0,0)});
+$('#cModelGet').onclick=()=>APP.downloadModel();$('#cModelStop').onclick=()=>APP.cancelModel();
+$('#cModelDel').onclick=run(async()=>{if(await ask(t('askModelDel'),{ok:t('cModelDel'),danger:true}))APP.deleteModel()});
 for(const b of document.querySelectorAll('#langs button'))b.onclick=run(()=>setLang(b.dataset.lang));
 for(const b of document.querySelectorAll('#thSeg button'))b.onclick=run(()=>saveSetting({threshold:+b.dataset.v}));
 for(const b of document.querySelectorAll('#thumbSeg button'))b.onclick=run(()=>saveSetting({thumb:b.dataset.v}));
@@ -1774,14 +2215,15 @@ $('#scan').onclick=run(async()=>{if(!$('#path').value.trim())return tell(t('need
 $('#cancel').onclick=run(()=>api('/api/cancel',{}));
 $('#suggest').onclick=run(async()=>{const d=await api('/api/suggested');for(const [id,s] of d.files)sel.set(id,s);paintSel();if(!d.files.length)tell(t('noSafe'))});
 $('#clear').onclick=()=>{sel.clear();paintSel()};
-$('#trash').onclick=run(async()=>{if(!await ask(t('askTrash',{n:sel.size}),{ok:t('toTrash'),danger:true}))return;const ids=[...sel.keys()];let r=await api('/api/trash',{ids});
+$('#trash').onclick=run(async()=>{let bytes=0;for(const b of sel.values())bytes+=b;
+ if(!await ask(t('askTrash',{n:sel.size,size:mb(bytes)})+'\n'+t(cfg.trashAutoClean?'trashClean':'trashManual'),{ok:t('toTrash'),danger:true}))return;const ids=[...sel.keys()];let r=await api('/api/trash',{ids});
  if(r.needConfirm){if(!await ask(t('askWhole',{n:r.needConfirm}),{ok:t('stillMove'),danger:true}))return;r=await api('/api/trash',{ids,force:true})}
  scanMedia(r.changed);sel.clear();await refresh();
  if(r.failed.length)await tell(t('failedN',{n:r.failed.length})+'\n'+r.failed.slice(0,8).map(f=>f.rel+'：'+(f.code?t('e_'+f.code):f.error)).join('\n'));
  if(stateCache.canUpscale&&r.lowRes&&r.lowRes.length){const x=r.lowRes[0];
   if(await ask(t('lowResAsk',{n:r.lowRes.length,ex:`${x.w}×${x.h}`}),{ok:t('goUpscale'),cancel:t('later')}))openUpscale(r.lowRes)}});
 $('#restore').onclick=run(async()=>{const r=await api('/api/restore',{});scanMedia(r.changed);await poll();tell(t('restored',{n:r.restored})+(r.skipped?'\n'+t('restSkip',{n:r.skipped}):'')+'\n'+t('rescan'))});
-$('#empty').onclick=run(async()=>{if(!await ask(t('askEmpty'),{ok:t('empty'),danger:true}))return;scanMedia((await api('/api/empty',{confirm:true})).changed);await poll()});
+$('#empty').onclick=run(async()=>{if(!await ask(t('askEmpty',{n:stateCache.trash,size:mb(stateCache.trashBytes||0)}),{ok:t('empty'),danger:true}))return;scanMedia((await api('/api/empty',{confirm:true})).changed);await poll()});
 $('#prev').onclick=run(async()=>{page--;await loadGroups();scrollTo(0,0)});$('#next').onclick=run(async()=>{page++;await loadGroups();scrollTo(0,0)});
 $('#vclose').onclick=()=>{$('#view').hidden=true};$('#vcmp').onclick=()=>{view.alt=!view.alt;paintView()};
 $('#vslide').onclick=()=>{view.slide=!view.slide;view.alt=false;view.x=50;paintView()};
@@ -1855,6 +2297,11 @@ def make_handler(app, token):
                         return self.send(200, {})
                     if p == "/api/share":
                         return self.send(200, app.find_similar(body["path"], body["root"]))
+                    if p == "/api/chars":
+                        return self.send(200, app.start_chars(body["path"]))
+                    if p == "/api/chars/cancel":
+                        app.char_cancel.set()
+                        return self.send(200, {})
                     if p == "/api/restore":
                         return self.send(200, app.restore())
                     if p == "/api/empty" and body.get("confirm") is True:
@@ -1869,19 +2316,28 @@ def make_handler(app, token):
                     if p == "/api/ls":
                         return self.send(200, list_dirs(q.get("path", [""])[0]))
                     if p == "/api/suggested":
-                        with app.lock:
-                            out = [(f["id"], f["size"]) for g in app.groups.values()
+                        with app.lock:                    # 有篩選時只勾選看得到的群組
+                            out = [(f["id"], f["size"]) for _, g in app.view_groups()[0]
                                    for f in g if f["kind"] in ("exact", "same")]
                         return self.send(200, {"files": out})
                     if p == "/api/groups":
                         off, lim = int(q["offset"][0]), int(q["limit"][0])
                         keys = ("id", "ref_id", "kind", "rel", "w", "h", "size")
                         with app.lock:
+                            items, kind, folder = app.view_groups()
                             page = [{"gid": gid, "files": [{k: f[k] for k in keys} for f in g]}
-                                    for gid, g in itertools.islice(app.groups.items(), off, off + lim)]
-                            return self.send(200, {"total": len(app.groups), "groups": page})
+                                    for gid, g in items[off:off + lim]]
+                            return self.send(200, {"total": len(items), "all": len(app.groups), "groups": page,
+                                                   "kind": kind, "dir": folder})
+                    if p == "/api/dirs":
+                        return self.send(200, {"dirs": app.group_dirs()})
+                    if p == "/api/chars":
+                        return self.send(200, app.char_page(int(q["offset"][0]), int(q["limit"][0]), 12))
+                    if p == "/api/chars/group":
+                        return self.send(200, app.char_group(int(q["index"][0])))
                     if p in ("/thumb", "/full"):
-                        f = app.by_id.get(int(q["id"][0]))
+                        i = int(q["id"][0])
+                        f = app.by_id.get(i) or app.char_by_id.get(i)
                         if not f:
                             return self.send(404, {"code": "notFound"})
                         ext = os.path.splitext(f["path"])[1].lower()

@@ -114,6 +114,99 @@ def check_ai(root, db):
         os.remove(os.path.join(root, "b_pose.png"))
 
 
+def check_views(root, db):
+    """排序、篩選與刪除"""
+    app = m.App(db, 2)
+    app.ready.wait(30)
+    b = Image.open(os.path.join(root, "b.png")).convert("RGB")
+    os.makedirs(os.path.join(root, "other", "deep"), exist_ok=True)
+    b.save(os.path.join(root, "other", "deep", "b2.png"))
+    b.save(os.path.join(root, "other", "b3.png"))
+    old = os.path.join(root, "other", "b3.png")
+    os.utime(old, (1000, 1000))
+    app.start_scan(root, 10)
+    while app.scanning:
+        time.sleep(0.05)
+    assert len(app.groups) == 2, app.message_args
+
+    def view(**patch):
+        app.set_settings(patch)
+        with app.lock:
+            return [g for _, g in app.view_groups()[0]]
+    def has(g, name):
+        return any(os.path.basename(f["rel"]) == name for f in g)
+    assert has(view(sortBy="oldest")[0], "b3.png")
+    assert has(view(sortBy="save")[0], "b3.png")                       # 兩份 PNG 副本最占空間
+    assert has(view(sortBy="size")[0], "a.png")
+    assert len(view(sortBy="folder")) == 2 and len(view(sortBy="newest")) == 2
+    only = view(filterKind="variant")
+    assert len(only) == 1 and has(only[0], "a_variant.png")
+    assert view(filterKind="rotated") == []
+    only = view(filterKind="all", filterDir="other")
+    assert len(only) == 1 and has(only[0], "b2.png")                    # 子資料夾也算
+    assert len(view(filterDir=".")) == 2 and len(view(filterDir="沒有這個")) == 2
+    assert {d["path"]: d["groups"] for d in app.group_dirs()}[os.path.join("other", "deep")] == 1
+    for bad in ({"sortBy": "x"}, {"filterKind": "x"}, {"charLevel": "x"}):
+        try:
+            app.set_settings(bad)
+            raise AssertionError(bad)
+        except m.UserError:
+            pass
+    ids = [f["id"] for g in view(filterDir="other") for f in g if f["kind"] == "exact"]
+    size = sum(app.by_id[i]["size"] for i in ids)
+    r = app.move_to_trash(ids, False)
+    st = app.state()
+    assert r["moved"] == len(ids) == st["trash"] and st["trashBytes"] == size, (r, st["trash"], st["trashBytes"])
+    assert app.restore()["restored"] == len(ids)
+    shutil.rmtree(os.path.join(root, "other"))
+
+
+class FakeCcip:
+    """假的角色模型：檔名第一個字母相同就是同一個角色"""
+
+    def __init__(self):
+        self.calls, self.opened = 0, 0
+
+    def ready(self):
+        return True
+
+    def open(self):
+        self.opened += 1
+
+    def close(self):
+        self.opened -= 1
+
+    def feature(self, rgb):
+        self.calls += 1
+        small = Image.frombytes("RGB", (m.CCIP_SIZE,) * 2, rgb).resize((16, 16), Image.BOX)
+        return np.asarray(small, np.float32).reshape(-1) - 128
+
+
+def check_chars(root, db):
+    app = m.App(db, 2)
+    app.ready.wait(30)
+    app.ccip = fake = FakeCcip()
+
+    def go():
+        app.start_chars(root)
+        while app.char["running"]:
+            time.sleep(0.02)
+        assert app.char["message"] == "done", app.char
+        return [sorted(os.path.basename(f["rel"]) for f in g) for g in app.char_groups]
+    groups = go()
+    assert groups == [["a.png", "a_copy.png", "a_half.jpg", "a_q40.jpg", "a_variant.png"]], groups
+    calls = fake.calls
+    assert calls and fake.opened == 0                                   # 用完有釋放模型
+    assert go() == groups and fake.calls == calls                       # 第二次全部用快取
+    again = m.App(db, 2)
+    again.ready.wait(30)
+    assert len(again.char_groups) == 1 and again.char["message"] == "done"     # 重開後載入
+    page = again.char_page(0, 20, 3)
+    assert page["total"] == 1 and page["groups"][0]["count"] == 5 and len(page["groups"][0]["files"]) == 3
+    assert len(again.char_group(0)["files"]) == 5
+    assert m.cluster_features(np.zeros((0, m.CCIP_DIM)), 0.1) == []
+
+
 def main():
     tmp = tempfile.mkdtemp()
     try:
@@ -134,6 +227,8 @@ def main():
             m.popcount = saved
         check_dir_cache(root, os.path.join(tmp, "c.db"))
         check_ai(root, os.path.join(tmp, "d.db"))
+        check_views(root, os.path.join(tmp, "e.db"))
+        check_chars(root, os.path.join(tmp, "f.db"))
         print("全部測試通過")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

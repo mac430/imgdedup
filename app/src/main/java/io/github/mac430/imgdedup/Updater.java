@@ -18,6 +18,7 @@ import androidx.core.content.FileProvider;
 import androidx.core.content.pm.PackageInfoCompat;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -197,7 +198,7 @@ class Updater {
             ArrayDeque<long[]> win = new ArrayDeque<>();   // {時間毫秒, 已下載位元組}
             try {
                 while (alive(g)) {
-                    long[] st = query(id);
+                    long[] st = query(dm(), id);
                     if (st == null) {                       // 使用者從通知列取消了
                         forget(id, false);
                         send("error", new JSONObject().put("code", "cancelled").put("detail", "")
@@ -205,7 +206,7 @@ class Updater {
                         return;
                     }
                     int status = (int) st[0];
-                    long done = st[1], total = st[2], reason = st[3];
+                    long reason = st[3];
                     if (status == DownloadManager.STATUS_SUCCESSFUL) {
                         forget(id, false);
                         install(id);
@@ -215,15 +216,7 @@ class Updater {
                         forget(id, true);
                         throw failure(reason);
                     }
-                    long now = SystemClock.elapsedRealtime();
-                    win.addLast(new long[]{now, done});
-                    while (win.size() > 2 && now - win.peekFirst()[0] > 4000) win.removeFirst();
-                    long dt = now - win.peekFirst()[0], speed = dt >= 900 ? (done - win.peekFirst()[1]) * 1000 / dt : -1;
-                    JSONObject j = new JSONObject()
-                            .put("percent", total > 0 ? (int) (done * 100 / total) : 0)
-                            .put("done", done).put("total", total).put("speed", speed)
-                            .put("paused", status == DownloadManager.STATUS_PAUSED)
-                            .put("pauseReason", status == DownloadManager.STATUS_PAUSED ? pauseCode(reason) : "");
+                    JSONObject j = progress(win, st);
                     send("downloading", j);
                     Thread.sleep(500);
                 }
@@ -233,9 +226,23 @@ class Updater {
         }, "imgdedup-download").start();
     }
 
+    /** 進度、最近 4 秒平均速度與暫停原因；win 存 {時間毫秒, 已下載位元組} */
+    static JSONObject progress(ArrayDeque<long[]> win, long[] st) throws JSONException {
+        long done = st[1], total = st[2], now = SystemClock.elapsedRealtime();
+        win.addLast(new long[]{now, done});
+        while (win.size() > 2 && now - win.peekFirst()[0] > 4000) win.removeFirst();
+        long dt = now - win.peekFirst()[0], speed = dt >= 900 ? (done - win.peekFirst()[1]) * 1000 / dt : -1;
+        boolean paused = st[0] == DownloadManager.STATUS_PAUSED;
+        return new JSONObject()
+                .put("percent", total > 0 ? (int) (done * 100 / total) : 0)
+                .put("done", done).put("total", total).put("speed", speed)
+                .put("paused", paused)
+                .put("pauseReason", paused ? pauseCode(st[3]) : "");
+    }
+
     /** {狀態, 已下載, 總大小, 原因}；找不到這筆下載回傳 null */
-    private long[] query(long id) {
-        try (Cursor c = dm().query(new DownloadManager.Query().setFilterById(id))) {
+    static long[] query(DownloadManager dm, long id) {
+        try (Cursor c = dm.query(new DownloadManager.Query().setFilterById(id))) {
             if (c == null || !c.moveToFirst()) return null;
             return new long[]{
                     c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
@@ -252,7 +259,7 @@ class Updater {
         return "other";
     }
 
-    private static UpdateError failure(long reason) {
+    static UpdateError failure(long reason) {
         if (reason == DownloadManager.ERROR_INSUFFICIENT_SPACE || reason == DownloadManager.ERROR_DEVICE_NOT_FOUND
                 || reason == DownloadManager.ERROR_FILE_ERROR || reason == DownloadManager.ERROR_FILE_ALREADY_EXISTS)
             return new UpdateError("storage", "");

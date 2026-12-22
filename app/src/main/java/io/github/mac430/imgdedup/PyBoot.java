@@ -19,6 +19,7 @@ final class PyBoot {
         Thumbs.init(app);
         Upscaler.init(app);
         Lpips.init(app);
+        Ccip.init(app);
         if (!Python.isStarted()) Python.start(new AndroidPlatform(app));
         return Python.getInstance().getModule("imgdedup");
     }

@@ -50,6 +50,7 @@ public class MainActivity extends ComponentActivity {
 
     private WebView web;
     private Updater updater;
+    private ModelStore models;
     private boolean askedNotification;
     private volatile String pendingShare;      // 從相簿分享進來、尚未交給網頁的圖片路徑
 
@@ -102,6 +103,7 @@ public class MainActivity extends ComponentActivity {
             }
         });
         updater = new Updater(this, this::emit);
+        models = new ModelStore(this, this::emit);
         web.addJavascriptInterface(new Bridge(), "ImgdedupApp");
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -215,6 +217,7 @@ public class MainActivity extends ComponentActivity {
         super.onResume();
         emit("resume", null);
         if (updater != null) updater.resume();
+        if (models != null) models.resume();
     }
 
     @Override
@@ -226,6 +229,7 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onPause() {
         if (updater != null) updater.pause();
+        if (models != null) models.pause();
         super.onPause();
     }
 
@@ -324,6 +328,22 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void installUpdate() {
             updater.downloadAndInstall();
+        }
+
+        /** 角色模型：下載、取消、刪除；結果用 model 事件通知 */
+        @JavascriptInterface
+        public void downloadModel() {
+            models.download();
+        }
+
+        @JavascriptInterface
+        public void cancelModel() {
+            models.cancel();
+        }
+
+        @JavascriptInterface
+        public void deleteModel() {
+            models.delete();
         }
 
         /** 檔案搬移後通知系統相簿更新 */

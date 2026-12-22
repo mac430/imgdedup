@@ -13,6 +13,8 @@
 - **重複／相似比對**：完全相同、同圖低畫質、差分、整體相似、旋轉／鏡像
 - **比對檢視**：切換對照圖，或兩張疊在一起用滑桿比對
 - **回收區**：刪除只會移到掃描資料夾內的 `_dedup_trash`，可全部還原；可設定 30 天後自動清空
+- **找同一個角色**：用動漫角色辨識模型 CCIP 把同一角色的圖排在一起，方便整理收藏；不會刪除或移動檔案。模型（約 143 MB）在第一次使用時由裝置直接向原作者下載
+- **排序與篩選**：依可省空間、檔案大小、日期、資料夾排序；依類型或資料夾篩選
 - **AI 判斷差分**：用動漫 LPIPS 模型找出像素比對漏掉的差分（換表情、換姿勢、加字）；可在設定關閉
 - **超解析度**：Real-CUGAN／waifu2x，2× 或 4×，結果另存新檔（只有 Android 版）
 - **分享進來找相似**：在相簿選一張圖分享給本 App
@@ -29,7 +31,7 @@
 
 ## 電腦 / Termux 直接執行
 
-核心程式是單一檔案 [`app/src/main/python/imgdedup.py`](app/src/main/python/imgdedup.py)，需要 Python 3.9+、Pillow、numpy（超解析度只有 Android 版有）。想用 AI 判斷差分，另外 `pip install onnxruntime`，並把兩個模型放在 `models/lpips/`（或用環境變數 `IMGDEDUP_LPIPS` 指定資料夾）：
+核心程式是單一檔案 [`app/src/main/python/imgdedup.py`](app/src/main/python/imgdedup.py)，需要 Python 3.9+、Pillow、numpy（超解析度只有 Android 版有）。想用 AI 判斷差分，另外 `pip install onnxruntime`，並把兩個模型放在 `models/lpips/`（或用環境變數 `IMGDEDUP_LPIPS` 指定資料夾）；想用「找同一個角色」，再把 [deepghs/ccip_onnx](https://huggingface.co/deepghs/ccip_onnx) 的 `ccip-caformer-24-randaug-pruned/model_feat.onnx` 放在 `models/ccip/`（或用 `IMGDEDUP_CCIP` 指定）：
 
 ```
 python imgdedup.py
