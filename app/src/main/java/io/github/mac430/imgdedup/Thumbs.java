@@ -9,6 +9,7 @@ import android.os.Build;
 import android.provider.MediaStore;
 import android.util.Size;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -19,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class Thumbs {
     private static Context ctx;
-    private static final Map<String, Long> IDS = new ConcurrentHashMap<>();
+    private static final Map<String, long[]> IDS = new ConcurrentHashMap<>();
 
     private Thumbs() {
     }
@@ -32,16 +33,17 @@ public final class Thumbs {
         return ctx != null && Build.VERSION.SDK_INT >= 29;
     }
 
-    /** 建立「檔案路徑 → 相簿編號」對照表，每次掃描前呼叫一次 */
+    /** 建立「檔案路徑 → 相簿編號、相簿記錄的修改時間（秒）」對照表，每次掃描前呼叫一次 */
     @SuppressWarnings("deprecation")
     public static int prepare() {
         if (!available()) return 0;
         IDS.clear();
-        String[] cols = {MediaStore.Images.Media._ID, MediaStore.Images.Media.DATA};
+        String[] cols = {MediaStore.Images.Media._ID, MediaStore.Images.Media.DATA,
+                MediaStore.Images.Media.DATE_MODIFIED};
         try (Cursor c = ctx.getContentResolver().query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cols, null, null, null)) {
             while (c != null && c.moveToNext()) {
                 String p = c.getString(1);
-                if (p != null) IDS.put(p, c.getLong(0));
+                if (p != null) IDS.put(p, new long[]{c.getLong(0), c.getLong(2)});
             }
         } catch (Exception ignored) {
             // 查不到就全部改用原圖
@@ -51,11 +53,13 @@ public final class Thumbs {
 
     public static byte[] get(String path, int size) {
         if (!available()) return null;
-        Long id = IDS.get(path);
-        if (id == null) return null;
+        long[] rec = IDS.get(path);
+        if (rec == null) return null;
+        // 檔案改過但相簿還沒更新：縮圖是舊內容，改讀原圖
+        if (Math.abs(new File(path).lastModified() / 1000 - rec[1]) > 2) return null;
         Bitmap b = null;
         try {
-            Uri uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
+            Uri uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, rec[0]);
             b = ctx.getContentResolver().loadThumbnail(uri, new Size(size, size), null);
             int w = b.getWidth(), h = b.getHeight();
             int[] px = new int[w * h];

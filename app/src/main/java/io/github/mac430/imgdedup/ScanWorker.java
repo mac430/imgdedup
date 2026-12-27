@@ -86,6 +86,7 @@ public class ScanWorker extends Worker {
                 .setContentTitle(Lang.text(c, "bgDone"))
                 .setContentText(Lang.text(c, "bgFound").replace("{n}", String.valueOf(groups)))
                 .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(open)
                 .build());
     }

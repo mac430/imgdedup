@@ -92,6 +92,7 @@ class ModelStore {
         if (id < 0) return;
         final int g = ++gen;
         new Thread(() -> {
+            boolean finished = false;
             ArrayDeque<long[]> win = new ArrayDeque<>();
             try {
                 while (alive(g)) {
@@ -101,6 +102,7 @@ class ModelStore {
                         throw new Updater.UpdateError("cancelled", "");
                     }
                     if (st[0] == DownloadManager.STATUS_SUCCESSFUL) {
+                        finished = true;
                         finish(id);
                         return;
                     }
@@ -112,7 +114,7 @@ class ModelStore {
                     Thread.sleep(500);
                 }
             } catch (Exception e) {
-                if (alive(g)) fail(e);
+                if (finished || alive(g)) fail(e);     // 核對失敗時就算 App 在背景也要回報，否則畫面會停在「核對中」
             }
         }, "imgdedup-model").start();
     }

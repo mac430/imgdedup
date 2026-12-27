@@ -66,7 +66,7 @@ except ImportError:
     pass
 
 TRASH = "_dedup_trash"
-CACHE_VERSION = 2   # 2：加入 8 個方向的雜湊（旋轉／鏡像）
+CACHE_VERSION = 3   # 2：加入 8 個方向的雜湊（旋轉／鏡像）；3：可能有透明區的圖不再用系統縮圖
 SIG = 384          # 精細比對時縮放到 SIG x SIG
 BLOCK = 8          # 每個分區的邊長
 # 判定門檻（0~255 的像素差）。寧可判成「差分」讓人看，也不要誤判成同一張。
@@ -91,6 +91,7 @@ DEFAULT_SETTINGS = {
 }
 SORTS = ("save", "size", "newest", "oldest", "folder")
 KINDS = ("exact", "same", "variant", "similar", "rotated")
+DIR_SETTLE_NS = 2_500_000_000
 THUMB_SIZE = 512       # 向系統要的縮圖大小（Android 相簿已產生的縮圖）
 THUMBS = None          # Android 版：Java 的 Thumbs 類別；電腦／Termux 版為 None
 _APP = None            # 同一個程序只有一個 App（前景介面與背景掃描共用）
@@ -118,21 +119,51 @@ TRASH_DAYS = 30
 
 # ───────────────────────── 影像分析 ─────────────────────────
 
+def upright(im):
+    """依 EXIF 轉正；EXIF 壞掉的圖照原樣用"""
+    try:
+        return ImageOps.exif_transpose(im)
+    except Exception:
+        return im
+
+
+def orientation_of(im):
+    try:
+        return im.getexif().get(0x0112, 1) or 1
+    except Exception:
+        return 1
+
+
+def has_alpha(im):
+    return im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+
+
+def to_8bit(im):
+    """16／32 位元灰階 → 8 位元。直接 convert 會把大於 255 的值全部變成白色"""
+    if im.mode.startswith("I;16"):
+        return Image.fromarray((np.asarray(im) >> 8).astype(np.uint8))
+    if im.mode in ("I", "F"):
+        a = np.nan_to_num(np.asarray(im, dtype=np.float64))
+        top = a.max() if a.size else 0
+        a = a * 255 if im.mode == "F" and top <= 1 else a / 256 if 255 < top <= 65535 else a * 255 / top if top > 65535 else a
+        return Image.fromarray(a.clip(0, 255).astype(np.uint8))
+    return im
+
+
 def load_rgb(source, target):
     """讀圖 → 依 EXIF 轉正、透明處補白、轉 RGB。回傳 (圖, 原寬, 原高, 是否動圖, 是否有透明區域)"""
     im = Image.open(source)
     w, h = im.size
-    orientation = im.getexif().get(0x0112, 1)
+    orientation = orientation_of(im)
     animated = bool(getattr(im, "is_animated", False))
     if im.format == "JPEG":
         im.draft("RGB", (target, target))   # 大幅加快大張 JPEG 解碼
-    im = ImageOps.exif_transpose(im)
+    im = upright(im)
     if orientation in (5, 6, 7, 8):
         w, h = h, w
-    if im.mode.startswith("I;16"):
-        im = Image.fromarray((np.asarray(im) >> 8).astype(np.uint8))
+    im = to_8bit(im)
     alpha = False
-    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+    if has_alpha(im):
         im = im.convert("RGBA")
         alpha = im.getchannel("A").getextrema()[0] < 250
         bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
@@ -196,9 +227,10 @@ def analyze(path, thumbs=None):
         try:
             with Image.open(path) as im:          # 只讀檔頭
                 w, h = im.size
-                orientation = im.getexif().get(0x0112, 1) or 1
+                orientation = orientation_of(im)
                 animated = bool(getattr(im, "is_animated", False))
-            if orientation == 1 and not animated:
+                alpha = has_alpha(im)              # 系統縮圖是 JPEG，透明處會變黑，指紋就不準了
+            if orientation == 1 and not animated and not alpha:
                 got = thumb_image(thumbs, path, w, h)
                 if got:
                     img, alpha = got
@@ -284,6 +316,11 @@ def lpips_input(path):
     return img.resize((LPIPS_SIZE, LPIPS_SIZE), Image.BILINEAR).tobytes()
 
 
+def content_key(f):
+    """代表檔案內容的代號：有 SHA 就用 SHA，否則用路徑＋大小＋修改時間（只用路徑的話，檔案改過會拿到舊結果）"""
+    return f["sha"] if f["sha"] and not f["sha"].startswith("u:") else f"u:{f['path']}|{f['size']}|{f['mtime']}"
+
+
 class OrtLpips:
     """電腦版：有安裝 onnxruntime 而且找得到模型檔時使用"""
 
@@ -295,22 +332,23 @@ class OrtLpips:
         self.diff = ort.InferenceSession(os.path.join(folder, "lpips_diff.onnx"), opt)
         self.cache, self.lock = OrderedDict(), threading.Lock()
 
-    def _features(self, path):
+    def _features(self, f):
+        key = content_key(f)
         with self.lock:
-            if path in self.cache:
-                self.cache.move_to_end(path)
-                return self.cache[path]
-        x = np.frombuffer(lpips_input(path), np.uint8).reshape(LPIPS_SIZE, LPIPS_SIZE, 3)
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key]
+        x = np.frombuffer(lpips_input(f["path"]), np.uint8).reshape(LPIPS_SIZE, LPIPS_SIZE, 3)
         x = (x.transpose(2, 0, 1)[None] / 255.0).astype(np.float32)
         feats = self.feat.run([f"feat_{i}" for i in range(5)], {"input": x})
         with self.lock:
-            self.cache[path] = feats
+            self.cache[key] = feats
             while len(self.cache) > 8:
                 self.cache.popitem(last=False)
         return feats
 
     def distance(self, a, b):
-        fa, fb = self._features(a["path"]), self._features(b["path"])
+        fa, fb = self._features(a), self._features(b)
         out = self.diff.run(["output"], {**{f"feat_x_{i}": fa[i] for i in range(5)},
                                          **{f"feat_y_{i}": fb[i] for i in range(5)}})[0]
         return float(np.asarray(out).ravel()[0])
@@ -323,14 +361,14 @@ class JavaLpips:
         self.cls = cls
 
     def distance(self, a, b):
-        def rgb(path):            # Java 端已有特徵就不用再解碼圖片
-            return None if self.cls.cached(path) else lpips_input(path)
-        d = self.cls.distance(a["path"], rgb(a["path"]), b["path"], rgb(b["path"]))
+        def rgb(f):               # Java 端已有特徵就不用再解碼圖片
+            return None if self.cls.cached(content_key(f)) else lpips_input(f["path"])
+        d = self.cls.distance(content_key(a), rgb(a), content_key(b), rgb(b))
         return None if d < 0 else float(d)
 
 
 class PairCache:
-    """AI 差異值依兩張圖的 SHA 存進資料庫，重新掃描時不用再算"""
+    """AI 差異值依兩張圖的內容代號存進資料庫，重新掃描時不用再算"""
 
     def __init__(self, inner, db_path):
         self.inner, self.db_path, self.new, self.lock = inner, db_path, {}, threading.Lock()
@@ -339,7 +377,7 @@ class PairCache:
         db.close()
 
     def distance(self, a, b):
-        key = tuple(sorted((a["sha"], b["sha"])))
+        key = tuple(sorted((content_key(a), content_key(b))))
         with self.lock:
             if key in self.known:
                 return self.known[key]
@@ -499,6 +537,15 @@ def skip_dir(base, name, excludes):
             or is_under(os.path.realpath(os.path.join(base, name)), excludes))
 
 
+def encodable(path):
+    """檔名編碼異常（不是 UTF-8）的路徑存不進資料庫"""
+    try:
+        path.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def walk_images(root, excludes=(), cache=None, fresh=None):
     """列出圖片。cache：{資料夾: (mtime, 子資料夾, 檔案)}；資料夾修改時間沒變就直接用上次的清單，
     不必重新讀資料夾和每個檔案的資訊。新讀到的資料夾放進 fresh"""
@@ -532,7 +579,8 @@ def walk_images(root, excludes=(), cache=None, fresh=None):
                             continue
             except OSError:
                 continue
-            if fresh is not None:
+            # 剛剛才變動的資料夾先不記：有些記憶卡的時間只精確到 2 秒，馬上又加進來的檔案會看不到
+            if fresh is not None and time.time_ns() - dm > DIR_SETTLE_NS:
                 fresh[d] = (dm, subdirs, entries)
         stack += [os.path.join(d, n) for n in sorted(subdirs, reverse=True) if not skip_dir(d, n, excludes)]
         for name, size, mtime, dev, ino in entries:
@@ -556,6 +604,25 @@ def load_dir_cache(db, root):
     return out
 
 
+class RowWriter:
+    """把結果分批寫進資料庫，每批立刻提交。
+    交易開著不放的話，掃描期間其他功能（例如改設定）會等到逾時，出現 database is locked"""
+
+    def __init__(self, db, sql):
+        self.db, self.sql, self.rows, self.last = db, sql, [], time.monotonic()
+
+    def add(self, row):
+        self.rows.append(row)
+        if len(self.rows) >= 200 or time.monotonic() - self.last > 2:
+            self.flush()
+
+    def flush(self):
+        if self.rows:
+            self.db.executemany(self.sql, self.rows)
+            self.db.commit()
+        self.rows, self.last = [], time.monotonic()
+
+
 def resolve_sha(files, db_path, workers, progress=None, cancel=None):
     """只有大小相同的檔案才可能完全相同，只對它們讀檔算 SHA-256；其他用路徑當代號"""
     counts = Counter(f["size"] for f in files)
@@ -570,16 +637,18 @@ def resolve_sha(files, db_path, workers, progress=None, cancel=None):
                 return f, file_sha(f["path"])
             except OSError:
                 return f, None
-        with ThreadPoolExecutor(workers) as pool:
-            for i, (f, sha) in enumerate(pool.map(work, need)):
-                if sha:
-                    f["sha"] = sha
-                    db.execute("UPDATE files SET sha=? WHERE path=? AND size=? AND mtime=?",
-                               (sha, f["path"], f["size"], f["mtime"]))
-                if progress:
-                    progress("hash", i + 1, len(need))
-        db.commit()
-        db.close()
+        out = RowWriter(db, "UPDATE files SET sha=? WHERE path=? AND size=? AND mtime=?")
+        try:
+            with ThreadPoolExecutor(workers) as pool:
+                for i, (f, sha) in enumerate(pool.map(work, need)):
+                    if sha:
+                        f["sha"] = sha
+                        out.add((sha, f["path"], f["size"], f["mtime"]))
+                    if progress:
+                        progress("hash", i + 1, len(need))
+            out.flush()
+        finally:
+            db.close()
     for f in files:
         if not f["sha"]:
             f["sha"] = "u:" + f["path"]
@@ -587,11 +656,21 @@ def resolve_sha(files, db_path, workers, progress=None, cancel=None):
 
 def collect(root, db_path, progress, cancel, workers, excludes=(), thumbs=None):
     db = open_db(db_path)
+    try:
+        files, errors = _collect(db, root, progress, cancel, workers, excludes, thumbs)
+    finally:
+        db.close()
+    if not cancel.is_set():
+        resolve_sha(files, db_path, workers, progress, cancel)
+    return files, errors
+
+
+def _collect(db, root, progress, cancel, workers, excludes, thumbs):
     progress("list", 0, 0)
     fresh = {}
     found = list(walk_images(root, excludes, load_dir_cache(db, root), fresh))
-    for d, (mtime, sub, ent) in fresh.items():
-        db.execute("INSERT OR REPLACE INTO dirs VALUES(?,?,?)", (d, mtime, json.dumps([sub, ent])))
+    db.executemany("INSERT OR REPLACE INTO dirs VALUES(?,?,?)",
+                   [(d, mtime, json.dumps([sub, ent])) for d, (mtime, sub, ent) in fresh.items() if encodable(d)])
     db.commit()
     if thumbs is not None:
         try:
@@ -601,50 +680,63 @@ def collect(root, db_path, progress, cancel, workers, excludes=(), thumbs=None):
     files, errors, todo = [], [], []
     cols = ("sha", "phash", "w", "h", "flat", "animated", "alpha", "ph8")
     for p, size, mtime in found:
-        try:
-            p.encode("utf-8")
-        except UnicodeEncodeError:
+        if not encodable(p):
             errors.append({"rel": os.path.relpath(p, root).encode("utf-8", "replace").decode(),
                            "error": "", "code": "badName"})
             continue
         base = {"path": p, "rel": os.path.relpath(p, root), "size": size, "mtime": mtime}
-        row = db.execute("SELECT sha,phash,w,h,flat,animated,alpha,ph8 FROM files WHERE path=? AND size=?"
-                         " AND mtime=? AND ver=?", (p, size, mtime, CACHE_VERSION)).fetchone()
-        if row:
-            files.append({**base, **dict(zip(cols, row))})
+        row = db.execute("SELECT ver,sha,phash,w,h,flat,animated,alpha,ph8 FROM files WHERE path=? AND size=?"
+                         " AND mtime=?", (p, size, mtime)).fetchone()
+        # 第 2 版的 JPEG 結果仍然正確（不會有透明區），不必全部重新分析
+        if row and (row[0] == CACHE_VERSION or row[0] == 2 and p.lower().endswith((".jpg", ".jpeg", ".jfif"))):
+            files.append({**base, **dict(zip(cols, row[1:]))})
         else:
-            todo.append(base)
+            todo.append((base, row[1] if row else None))        # 內容沒變，算過的 SHA-256 可以沿用
 
-    def work(base):
+    def work(item):
+        base, sha = item
         if cancel.is_set():
             return base, None, None
         try:
-            return base, analyze(base["path"], thumbs), None
+            return base, {**analyze(base["path"], thumbs), "sha": sha}, None
         except Exception as e:  # 壞檔不該讓整次掃描中斷
             return base, None, f"{type(e).__name__}: {e}"
 
-    total = len(found)
+    total = len(files) + len(todo)
     done = len(files)
     progress("analyze", done, total)
+    out = RowWriter(db, "INSERT OR REPLACE INTO files(path,size,mtime,ver,sha,phash,w,h,flat,animated,alpha,ph8)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
     with ThreadPoolExecutor(workers) as pool:
         for base, info, err in pool.map(work, todo):
             done += 1
             if info:
                 files.append({**base, **info})
-                db.execute("INSERT OR REPLACE INTO files(path,size,mtime,ver,sha,phash,w,h,flat,animated,alpha,ph8)"
-                           " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (base["path"], base["size"], base["mtime"], CACHE_VERSION,
-                            *(info[c] for c in cols)))
-                if done % 200 == 0:
-                    db.commit()
+                out.add((base["path"], base["size"], base["mtime"], CACHE_VERSION, *(info[c] for c in cols)))
             elif err:
                 errors.append({"rel": base["rel"], "error": err})
             progress("analyze", done, total)
-    db.commit()
-    db.close()
-    if not cancel.is_set():
-        resolve_sha(files, db_path, workers, progress, cancel)
+    out.flush()
     return files, errors
+
+
+def forget_edited_dirs(files, db_path):
+    """直接改寫內容的檔案不會改變資料夾的修改時間，所以會沿用舊清單。
+    群組裡有這種檔案時，清掉那些資料夾的紀錄並回傳 True，讓呼叫端重新掃描"""
+    dirs = set()
+    for f in files:
+        try:
+            st = os.stat(f["path"])
+        except OSError:
+            continue
+        if (st.st_size, st.st_mtime_ns) != (f["size"], f["mtime"]):
+            dirs.add(os.path.dirname(f["path"]))
+    if dirs:
+        db = open_db(db_path)
+        db.executemany("DELETE FROM dirs WHERE path=?", [(d,) for d in dirs])
+        db.commit()
+        db.close()
+    return bool(dirs)
 
 
 class SigCache:
@@ -668,12 +760,18 @@ class SigCache:
 
 
 def quality_key(f, rule="resolution", prefer=()):
-    """愈前面愈值得保留。偏好資料夾優先，其次依規則，最後檔名短、路徑字母序"""
+    """愈前面愈值得保留。偏好資料夾優先，其次依規則，最後檔名短、路徑字母序。
+    分享進來、不在掃描資料夾裡的圖片永遠排最後：它可能只是暫存檔，不能拿它當「保留」而建議刪掉真正的檔案"""
     pref = 0 if prefer and is_under(f["path"], prefer) else 1
     res, size, mtime = -f["w"] * f["h"], -f["size"], f["mtime"]
     primary = {"resolution": (res, size, mtime), "size": (size, res, mtime),
                "oldest": (mtime, res, size), "newest": (-mtime, res, size)}.get(rule, (res, size, mtime))
-    return (pref, *primary, len(os.path.basename(f["path"])), f["path"])
+    return (bool(f.get("external")), pref, *primary, len(os.path.basename(f["path"])), f["path"])
+
+
+def is_safe(f):
+    """可放心刪除（會被「勾選建議項」選到）"""
+    return f["kind"] in ("exact", "same") and not f.get("external")
 
 
 def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=4,
@@ -819,7 +917,7 @@ def build_groups(files, threshold, ignored, progress=None, cancel=None, workers=
             out.append({**f, "kind": kind, "ref": ref["path"] if ref else None})
             out += [{**c, "kind": "exact", "ref": f["path"]} for c in by_sha[f["sha"]][1:]]
         groups.append(out)
-    groups.sort(key=lambda g: -sum(f["size"] for f in g if f["kind"] in ("exact", "same")))
+    groups.sort(key=lambda g: -sum(f["size"] for f in g if is_safe(f)))
     if hasattr(ai, "flush"):
         ai.flush()
     return groups
@@ -839,7 +937,7 @@ def _java_upscaler():
 
 class App:
     FILE_KEYS = ("path", "rel", "size", "mtime", "sha", "phash", "ph8", "w", "h", "flat", "animated", "alpha",
-                 "kind", "ref")
+                 "kind", "ref", "external")
 
     def __init__(self, db_path, workers):
         self.db_path, self.workers = db_path, workers
@@ -860,39 +958,46 @@ class App:
         self.char_groups, self.char_by_id = [], {}
         self.char_cancel = threading.Event()
         self._ai = False           # 尚未載入；None 表示這個環境沒有 AI 模型
+        self.rev = 0               # 每次換一批群組就加一，網頁據此知道畫面上的清單已經作廢
+        self.background = False    # 正在執行充電時的背景掃描
+        self._trash_cache = (None, 0.0, (0, 0))
         self.last_active = 0.0     # 最後一次有人操作介面的時間（背景掃描會避開）
         open_db(db_path).close()
         threading.Thread(target=self._startup, daemon=True).start()
 
     # ── 設定與統計 ──
-    def _read(self, table, key, default):
+    def _db(self, work):
+        """開資料庫 → 執行 → 一定會關閉（發生錯誤也不會留下開著的連線）"""
         db = open_db(self.db_path)
-        row = db.execute(f"SELECT v FROM {table} WHERE k=?", (key,)).fetchone()
-        db.close()
+        try:
+            out = work(db)
+            db.commit()
+            return out
+        finally:
+            db.close()
+
+    def _read(self, table, key, default):
+        row = self._db(lambda db: db.execute(f"SELECT v FROM {table} WHERE k=?", (key,)).fetchone())
         try:
             return json.loads(row[0]) if row else default
         except ValueError:
             return default
 
     def _write(self, table, key, value):
-        db = open_db(self.db_path)
         if value is None:
-            db.execute(f"DELETE FROM {table} WHERE k=?", (key,))
+            self._db(lambda db: db.execute(f"DELETE FROM {table} WHERE k=?", (key,)))
         else:
-            db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?, ?)", (key, json.dumps(value, ensure_ascii=False)))
-        db.commit()
-        db.close()
+            text = json.dumps(value, ensure_ascii=False)
+            self._db(lambda db: db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?, ?)", (key, text)))
 
     def settings(self):
         out = dict(DEFAULT_SETTINGS)
-        db = open_db(self.db_path)
-        for k, v in db.execute("SELECT k, v FROM settings"):
+        for k, v in self._db(lambda db: db.execute("SELECT k, v FROM settings").fetchall()):
             if k in out:
                 try:
                     out[k] = json.loads(v)
                 except ValueError:
                     out[k] = v          # 舊版直接存字串（lang）
-        db.close()
         return out
 
     def get_lang(self):
@@ -952,13 +1057,16 @@ class App:
         with self.lock:
             if self.scanning or self.char["running"]:
                 raise UserError("busy")
-            db = open_db(self.db_path)
-            db.execute("DELETE FROM files")
-            db.execute("DELETE FROM ccip")
-            db.execute("DELETE FROM dirs")
-            db.commit()
-            db.execute("VACUUM")
-            db.close()
+            def clear(db):
+                # 標記過「不是重複」的圖片要留著 SHA-256，否則清除後那些標記會對不起來
+                db.execute("DELETE FROM files WHERE sha IS NULL OR sha NOT IN"
+                           " (SELECT a FROM ignored UNION SELECT b FROM ignored)")
+                db.execute("UPDATE files SET ver=0")
+                db.execute("DELETE FROM ccip")
+                db.execute("DELETE FROM dirs")
+                db.commit()
+                db.execute("VACUUM")
+            self._db(clear)
         return {}
 
     def reset_stats(self):
@@ -966,10 +1074,7 @@ class App:
         return {}
 
     def ignored(self):
-        db = open_db(self.db_path)
-        rows = set(db.execute("SELECT a,b FROM ignored").fetchall())
-        db.close()
-        return rows
+        return set(self._db(lambda db: db.execute("SELECT a,b FROM ignored").fetchall()))
 
     def get_ai(self):
         if self._ai is False:
@@ -1008,8 +1113,8 @@ class App:
             self.ready.set()
 
     def save_results(self):
-        if not self.root or not self.settings()["keepResults"]:
-            return
+        if not self.root or self.scanning and self.message != "done" or not self.settings()["keepResults"]:
+            return                  # 掃描中還沒有結果：不要用空的清單蓋掉上次的
         data = {"root": self.root, "threshold": self.threshold, "time": int(time.time()),
                 "message": self.message, "messageArgs": self.message_args,
                 "groups": [[{k: f.get(k) for k in self.FILE_KEYS} for f in g] for g in self.groups.values()]}
@@ -1044,6 +1149,7 @@ class App:
                     groups += build_groups(alive, data["threshold"], ignored, workers=self.workers, **opts)
             with self.lock:
                 self.root, self.threshold = data["root"], data["threshold"]
+                self.rev += 1
                 for g in groups:
                     self.add_group(g)
                 self.message, self.message_args = "loaded", {"time": data["time"], **data.get("messageArgs", {})}
@@ -1052,7 +1158,7 @@ class App:
 
     # ── 掃描 ──
     def start_scan(self, root, threshold):
-        root = os.path.realpath(os.path.expanduser(root))
+        root, threshold = os.path.realpath(os.path.expanduser(root)), int(threshold)
         if not os.path.isdir(root):
             raise UserError("noFolder")
         if TRASH in root.split(os.sep):
@@ -1060,11 +1166,11 @@ class App:
         with self.lock:
             if self.scanning or (self.job and self.job["running"]) or self.char["running"]:
                 raise UserError("busy")
-            self.scanning, self.root, self.threshold = True, root, max(0, min(int(threshold), 20))
+            self.scanning, self.root, self.threshold = True, root, max(0, min(threshold, 20))
+            self.rev += 1
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
             self.message_args = {}
             self.cancel.clear()
-        self._write("settings", "lastRoot", root)
         threading.Thread(target=self._scan, daemon=True).start()
 
     def _progress(self, phase, done, total):
@@ -1072,14 +1178,11 @@ class App:
 
     def _scan(self):
         try:
+            self._write("settings", "lastRoot", self.root)
             cfg = self.settings()
             if cfg["trashAutoClean"]:
                 self.purge_trash(self.root)
-            files, errors = collect(self.root, self.db_path, self._progress, self.cancel, self.workers,
-                                    cfg["excludes"], THUMBS)
-            groups = [] if self.cancel.is_set() else build_groups(
-                files, self.threshold, self.ignored(), self._progress, self.cancel, self.workers,
-                **self._group_opts())
+            files, errors, groups = self._collect_groups(cfg)
             with self.lock:
                 self.errors = errors
                 if self.cancel.is_set():
@@ -1096,6 +1199,20 @@ class App:
         finally:
             self.scanning = False
 
+    def _collect_groups(self, cfg, extra=None):
+        """收集圖片並分組。extra(files)：分組前補上要找的圖片"""
+        for attempt in range(2):
+            files, errors = collect(self.root, self.db_path, self._progress, self.cancel, self.workers,
+                                    cfg["excludes"], THUMBS)
+            if extra is not None and not self.cancel.is_set():
+                extra(files)
+            groups = [] if self.cancel.is_set() else build_groups(
+                files, self.threshold, self.ignored(), self._progress, self.cancel, self.workers,
+                **self._group_opts())
+            if self.cancel.is_set() or not forget_edited_dirs((f for g in groups for f in g), self.db_path):
+                break
+        return files, errors, groups
+
     # ── 排序與篩選 ──
     def view_groups(self):
         """依設定排序、篩選後的群組 [(gid, files)]。呼叫時要持有 self.lock"""
@@ -1108,7 +1225,7 @@ class App:
             items = [x for x in items if any(f["kind"] == kind for f in x[1])]
         if folder:
             items = [x for x in items if any(self._in_dir(f, folder) for f in x[1])]
-        keys = {"save": lambda g: (-sum(f["size"] for f in g if f["kind"] in ("exact", "same")),),
+        keys = {"save": lambda g: (-sum(f["size"] for f in g if is_safe(f)),),
                 "size": lambda g: (-sum(f["size"] for f in g),),
                 "newest": lambda g: (-max(f["mtime"] for f in g),),
                 "oldest": lambda g: (min(f["mtime"] for f in g),),
@@ -1241,10 +1358,10 @@ class App:
                             out[f["path"]] = v
                             db.execute("INSERT OR REPLACE INTO ccip VALUES(?,?,?,?)",
                                        (f["path"], f["size"], f["mtime"], v.astype("<f2").tobytes()))
+                            db.commit()      # 立刻提交，算下一張的時候才不會鎖住資料庫
                         if done - total0 >= 5:
                             self.char["eta"] = int((time.monotonic() - start) / (done - total0) * (len(reps) - done))
                         self._char_progress("char", done, len(reps))
-                    db.commit()
             return out, failed
         finally:
             self.char["eta"] = None
@@ -1301,12 +1418,13 @@ class App:
 
     def state(self):
         with self.lock:
-            sug = [f for g in self.groups.values() for f in g if f["kind"] in ("exact", "same")]
-            trash = self.read_manifest()
+            sug = [f for g in self.groups.values() for f in g if is_safe(f)]
+            trash, trash_bytes = self._trash_info()
             job = dict(self.job) if self.job else None
             if job:
                 job["results"] = job["results"][-50:]
             return {"version": VERSION, "releases": RELEASES_URL, "root": self.root, "scanning": self.scanning,
+                    "rev": self.rev,
                     "phase": self.phase, "done": self.done, "total": self.total, "message": self.message,
                     "messageArgs": self.message_args, "settings": self.settings(), "stats": self.stats(),
                     "groups": len(self.groups), "suggested": len(sug),
@@ -1314,7 +1432,7 @@ class App:
                     "errors": self.errors[:30], "errorCount": len(self.errors),
                     "char": {**self.char, "groups": len(self.char_groups),
                              "model": None if self.ccip is None else self.ccip.ready()},
-                    "trash": len(trash), "trashBytes": sum(self._size(x) for x in trash), "canUpscale": self.upscaler is not None,
+                    "trash": trash, "trashBytes": trash_bytes, "canUpscale": self.upscaler is not None,
                     "android": IS_ANDROID, "canAi": self.get_ai() is not None,
                     "gpu": bool(self.upscaler and self.upscaler.gpu()), "job": job}
 
@@ -1325,6 +1443,18 @@ class App:
         except OSError:
             return 0
 
+    def _trash_info(self):
+        """回收區的檔案數與容量。網頁每 0.7 秒問一次，紀錄檔沒變就用上次算好的"""
+        try:
+            st = os.stat(os.path.join(self.root or "", TRASH, "manifest.jsonl"))
+        except OSError:
+            return 0, 0
+        key, now = (self.root, st.st_size, st.st_mtime_ns), time.monotonic()
+        if self._trash_cache[0] != key or now - self._trash_cache[1] > 10:
+            items = self.read_manifest()
+            self._trash_cache = (key, now, (len(items), sum(self._size(x) for x in items)))
+        return self._trash_cache[2]
+
     def trash_dir(self, root=None):
         d = os.path.join(root or self.root, TRASH)
         if os.path.islink(d):
@@ -1332,19 +1462,42 @@ class App:
         return d
 
     def read_manifest(self, root=None):
+        """回收區的紀錄（只含檔案還在的）。壞掉的行跳過，不能因為一行壞掉就全部還原不了；
+        紀錄檔存在卻讀不到時丟出 OSError，免得呼叫端拿空清單去覆蓋它"""
         root = root or self.root
         if not root:
             return []
+        trash, out = os.path.join(root, TRASH), []
         try:
-            trash = os.path.join(root, TRASH)
-            with open(os.path.join(trash, "manifest.jsonl"), encoding="utf-8") as f:
-                items = [json.loads(line) for line in f if line.strip()]
-            return [x for x in items if os.path.exists(os.path.join(trash, x["trash"]))]
-        except (OSError, ValueError, KeyError):
+            with open(os.path.join(trash, "manifest.jsonl"), encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
             return []
+        for line in lines:
+            try:
+                x = json.loads(line)
+                if isinstance(x["orig"], str) and os.path.lexists(os.path.join(trash, x["trash"])):
+                    out.append(x)
+            except (ValueError, KeyError, TypeError):
+                continue
+        return out
+
+    @staticmethod
+    def _write_manifest(trash, items):
+        """先寫到暫存檔再換掉，中途當掉也不會弄丟紀錄"""
+        path = os.path.join(trash, "manifest.jsonl")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in items)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
 
     def purge_trash(self, root, days=TRASH_DAYS):
         """刪除回收區中放超過 days 天的批次；回傳刪除的檔案數"""
+        with self.lock:
+            return self._purge_trash(root, days)
+
+    def _purge_trash(self, root, days):
         try:
             trash = self.trash_dir(root)
         except UserError:
@@ -1363,16 +1516,16 @@ class App:
                 continue
             for b, _, names in os.walk(d):
                 for n in names:
-                    count += 1
+                    p = os.path.join(b, n)
                     try:
-                        size += os.path.getsize(os.path.join(b, n))
+                        n_bytes = os.path.getsize(p)
+                        os.remove(p)
                     except OSError:
-                        pass
+                        continue                  # 刪不掉的不算，紀錄也會留著，之後仍可還原
+                    count, size = count + 1, size + n_bytes
             shutil.rmtree(d, ignore_errors=True)
         if count:
-            left = self.read_manifest(root)
-            with open(os.path.join(trash, "manifest.jsonl"), "w", encoding="utf-8") as f:
-                f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in left)
+            self._write_manifest(trash, self.read_manifest(root))
             self.add_stats(deleted=count, deletedBytes=size)
         return count
 
@@ -1385,8 +1538,13 @@ class App:
         with self.lock:
             if self.scanning:
                 raise UserError("busy")
-            ids = {int(i) for i in ids if int(i) in self.by_id}
-            wiped = [g for g in self.groups.values() if all(f["id"] in ids for f in g)]
+            ids = {int(i) for i in ids}
+            ids = {i for i in ids if i in self.by_id and not self.by_id[i].get("external")}
+            if not ids:
+                return {"moved": 0, "failed": [], "changed": [], "lowRes": []}
+            # 沒勾選的那幾張如果已經不在了（被別的 App 刪掉），或只是分享進來的暫存檔，也算「一張都不留」
+            wiped = [g for g in self.groups.values() if any(f["id"] in ids for f in g) and not any(
+                f["id"] not in ids and not f.get("external") and os.path.exists(f["path"]) for f in g)]
             if wiped and not force:
                 return {"needConfirm": len(wiped)}
             touched = [g for g in self.groups.values() if any(f["id"] in ids for f in g)]
@@ -1397,7 +1555,11 @@ class App:
             self._remember_trash_root()
             batch = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
             moved, failed, size = set(), [], 0
-            with open(os.path.join(trash, "manifest.jsonl"), "a", encoding="utf-8") as log:
+            with open(os.path.join(trash, "manifest.jsonl"), "a+", encoding="utf-8", errors="replace") as log:
+                log.seek(0)
+                old = log.read()
+                if old and not old.endswith("\n"):
+                    log.write("\n")                  # 上次寫到一半就中斷：不要接在壞掉的那行後面
                 for i in ids:
                     f = self.by_id[i]
                     try:
@@ -1407,6 +1569,8 @@ class App:
                         dest_rel = os.path.join(batch, f["rel"])
                         dest = os.path.join(trash, dest_rel)
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        if os.path.lexists(dest):
+                            raise FileExistsError(f"{dest_rel} already exists")     # 絕不覆蓋回收區裡的檔案
                         # 先記錄再搬移：中途當掉也還原得回來
                         log.write(json.dumps({"orig": f["rel"], "trash": dest_rel}, ensure_ascii=False) + "\n")
                         log.flush()
@@ -1421,7 +1585,7 @@ class App:
             # 被處理過的群組中留下來、但解析度偏低的圖片 → 建議超解析度
             low = [{"id": f["id"], "rel": f["rel"], "w": f["w"], "h": f["h"]}
                    for g in touched for f in g
-                   if f["id"] not in moved and min(f["w"], f["h"]) < LOW_RES and not f["animated"]]
+                   if f["id"] not in moved and not f.get("external") and min(f["w"], f["h"]) < LOW_RES and not f["animated"]]
             self._drop(moved)
             self.save_results()
         if moved:
@@ -1447,14 +1611,25 @@ class App:
 
     def ignore_group(self, gid):
         with self.lock:
-            g = self.groups.pop(int(gid), None)
+            g = self.groups.get(int(gid))
             if g is None:
                 return {}
+            # 還沒算過 SHA-256 的先補算並存起來：只用路徑當代號的話，之後檔案一算出 SHA，標記就失效了
+            known = []
+            for f in g:
+                if f["sha"].startswith("u:"):
+                    try:
+                        f["sha"] = file_sha(f["path"])
+                        known.append((f["sha"], f["path"], f["size"], f["mtime"]))
+                    except OSError:
+                        pass
             shas = sorted({f["sha"] for f in g})
-            db = open_db(self.db_path)
-            db.executemany("INSERT OR IGNORE INTO ignored VALUES(?,?)", itertools.combinations(shas, 2))
-            db.commit()
-            db.close()
+
+            def save(db):
+                db.executemany("UPDATE files SET sha=? WHERE path=? AND size=? AND mtime=?", known)
+                db.executemany("INSERT OR IGNORE INTO ignored VALUES(?,?)", itertools.combinations(shas, 2))
+            self._db(save)
+            del self.groups[int(gid)]
             for sha in shas:                         # 完全相同的副本仍然要列出
                 same = [f for f in g if f["sha"] == sha]
                 if len(same) > 1:
@@ -1476,15 +1651,19 @@ class App:
                     continue                          # 紀錄被竄改，忽略
                 if not os.path.exists(src):
                     continue
-                if os.path.exists(dst):
+                if os.path.lexists(dst):
                     left.append(item)                 # 原位置已有同名檔，不覆蓋
                     continue
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                os.rename(src, dst)
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    os.rename(src, dst)
+                except OSError:
+                    left.append(item)                 # 這個搬不回去就留著，其他的繼續還原
+                    continue
                 count += 1
                 changed += [src, dst]
-            with open(os.path.join(trash, "manifest.jsonl"), "w", encoding="utf-8") as f:
-                f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in left)
+            if os.path.isdir(trash):
+                self._write_manifest(trash, left)
         if count:
             self.add_stats(restored=count)
         return {"restored": count, "skipped": len(left), "changed": changed}
@@ -1495,10 +1674,10 @@ class App:
                 raise UserError("notReady")
             d = self.trash_dir()
             changed = [os.path.join(b, n) for b, _, names in os.walk(d) for n in names]
-            size = sum(os.path.getsize(p) for p in changed if os.path.isfile(p))
+            files = [p for p in changed if os.path.dirname(p) != d]      # 不算紀錄檔和 .nomedia
+            size = sum(os.path.getsize(p) for p in files if os.path.isfile(p))
             if os.path.isdir(d):
                 shutil.rmtree(d)
-        files = [p for p in changed if not p.endswith(("manifest.jsonl", ".nomedia"))]
         if files:
             self.add_stats(deleted=len(files), deletedBytes=size)
         return {"changed": changed}
@@ -1515,6 +1694,7 @@ class App:
             if self.scanning or (self.job and self.job["running"]) or self.char["running"]:
                 raise UserError("busy")
             self.scanning, self.root, self.threshold = True, root, 14
+            self.rev += 1
             self.groups, self.errors, self.by_id, self.message = OrderedDict(), [], {}, ""
             self.message_args = {}
             self.cancel.clear()
@@ -1522,25 +1702,27 @@ class App:
         def run():
             try:
                 cfg = self.settings()
-                files, errors = collect(root, self.db_path, self._progress, self.cancel, self.workers,
-                                        cfg["excludes"], THUMBS)
-                if not any(f["path"] == target for f in files):
+                inside = is_under(target, [root]) and TRASH not in target.split(os.sep)
+
+                def add_target(files):
+                    if any(f["path"] == target for f in files):
+                        return
                     st = os.stat(target)
-                    files.append({"path": target, "rel": os.path.basename(target), "size": st.st_size,
-                                  "mtime": st.st_mtime_ns, **analyze(target)})
+                    files.append({"path": target, "size": st.st_size, "mtime": st.st_mtime_ns,
+                                  "rel": os.path.relpath(target, root) if inside else os.path.basename(target),
+                                  "external": not inside, **analyze(target)})
                     resolve_sha(files, self.db_path, self.workers)
-                me = next(f for f in files if f["path"] == target)
-                groups = build_groups(files, 14, self.ignored(), self._progress, self.cancel, self.workers,
-                                      **self._group_opts())
-                hit = [g for g in groups if any(f["sha"] == me["sha"] for f in g)]
+                files, errors, groups = self._collect_groups(cfg, add_target)
+                hit = [g for g in groups if any(f["path"] == target for f in g)]
                 with self.lock:
                     self.errors = errors
-                    for g in hit:
-                        self.add_group(g)
-                    self.message = "shareDone" if hit else "shareNone"
-                    self.message_args = {"name": os.path.basename(target), "n": sum(len(g) - 1 for g in hit)}
-            except UserError as e:
-                self.message, self.message_args = "failed", {"error": e.code}
+                    if self.cancel.is_set():
+                        self.message, self.message_args = "cancelled", {}
+                    else:
+                        for g in hit:
+                            self.add_group(g)
+                        self.message_args = {"name": os.path.basename(target), "n": sum(len(g) - 1 for g in hit)}
+                        self.message = "shareDone" if hit else "shareNone"
             except Exception as e:
                 self.message, self.message_args = "failed", {"error": f"{type(e).__name__}: {e}"}
             finally:
@@ -1569,42 +1751,45 @@ class App:
 
     def _upscale(self, items, model, scale, denoise):
         noise = {"off": -1, "low": 1, "high": 3}[denoise]
-        changed = []
-        for f in items:
-            if self.job_cancel.is_set():
-                break
-            self.job["current"] = f["rel"]
-            try:
-                out = upscale_file(self.upscaler, f["path"], model, scale, noise)
-                changed.append(out)
-                self.job["results"].append({"rel": f["rel"], "out": os.path.basename(out)})
-                self.job["ok"] += 1
-                self.add_stats(upscaled=1)
-            except UserError as e:
-                self.job["results"].append({"rel": f["rel"], "code": e.code})
-                self.job["failed"] += 1
-            except Exception as e:
-                self.job["results"].append({"rel": f["rel"], "code": "generic",
-                                            "detail": f"{type(e).__name__}: {e}"})
-                self.job["failed"] += 1
-            self.job["done"] += 1
-        self.job["changed"] = changed
-        self.job["running"] = False
-        self.job["current"] = ""
+        job, changed = self.job, []
+        try:
+            for f in items:
+                if self.job_cancel.is_set():
+                    break
+                job["current"] = f["rel"]
+                try:
+                    out = upscale_file(self.upscaler, f["path"], model, scale, noise)
+                except UserError as e:
+                    job["results"].append({"rel": f["rel"], "code": e.code})
+                    job["failed"] += 1
+                except Exception as e:
+                    job["results"].append({"rel": f["rel"], "code": "generic", "detail": f"{type(e).__name__}: {e}"})
+                    job["failed"] += 1
+                else:
+                    changed.append(out)
+                    job["results"].append({"rel": f["rel"], "out": os.path.basename(out)})
+                    job["ok"] += 1
+                job["done"] += 1
+            if job["ok"]:
+                self.add_stats(upscaled=job["ok"])
+        finally:
+            job.update(changed=changed, current="", running=False)
 
 
 def upscale_file(up, path, model, scale, noise):
     """讀圖 → 原生超解析度（RGB）→ 透明度用 LANCZOS 放大 → 存成新檔，原檔不動"""
-    im = ImageOps.exif_transpose(Image.open(path))
-    w, h = im.size
-    if w * h * scale * scale > MAX_UPSCALE_PIXELS:
-        raise UserError("tooLarge")
-    alpha = None
-    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
-        im = im.convert("RGBA")
-        if im.getchannel("A").getextrema()[0] < 250:
-            alpha = im.getchannel("A")
-    rgb = im.convert("RGB")
+    with Image.open(path) as src:
+        if src.size[0] * src.size[1] * scale * scale > MAX_UPSCALE_PIXELS:
+            raise UserError("tooLarge")
+        icc = src.info.get("icc_profile") if src.mode in ("RGB", "RGBA", "P") else None
+        im = to_8bit(upright(src))
+        w, h = im.size
+        alpha = None
+        if has_alpha(im):
+            im = im.convert("RGBA")
+            if im.getchannel("A").getextrema()[0] < 250:
+                alpha = im.getchannel("A")
+        rgb = im.convert("RGB")
     res = up.upscale(rgb.tobytes(), w, h, model, scale, noise)
     if res is None:
         raise UserError("upscaleFailed")
@@ -1620,10 +1805,17 @@ def upscale_file(up, path, model, scale, noise):
     while os.path.exists(dest):
         dest = f"{stem}_{model}{scale}x_{n}{ext}"
         n += 1
-    if ext == ".png":
-        out.save(dest, "PNG", optimize=False, compress_level=6)
-    else:
-        out.save(dest, "JPEG", quality=95, subsampling=0)
+    try:
+        if ext == ".png":
+            out.save(dest, "PNG", optimize=False, compress_level=6, icc_profile=icc)
+        else:
+            out.save(dest, "JPEG", quality=95, subsampling=0, icc_profile=icc)
+    except BaseException:
+        try:
+            os.remove(dest)             # 空間不足之類的失敗：不要留下壞掉的半張圖
+        except OSError:
+            pass
+        raise
     return dest
 
 
@@ -1707,7 +1899,7 @@ progress{width:100%;height:8px;accent-color:var(--acc)}
 .item img{width:100%;height:var(--cell);object-fit:contain;background:#8882;display:block;cursor:zoom-in}
 .item label{display:block;padding:6px 8px;cursor:pointer}.item input{width:19px;height:19px;vertical-align:middle;margin:0 4px 0 0}
 .tag{display:inline-block;font-size:12px;border-radius:6px;padding:0 6px;color:#fff}
-.keep{background:#16a34a}.exact{background:#dc2626}.same{background:#ea580c}.variant{background:#7c3aed}.similar{background:#64748b}.rotated{background:#0d9488}
+.keep{background:#16a34a}.exact{background:#dc2626}.same{background:#ea580c}.variant{background:#7c3aed}.similar{background:#64748b}.rotated{background:#0d9488}.shared{background:#0369a1}
 .legend{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:13px;color:var(--dim);margin-top:8px}
 #bar{position:fixed;left:0;right:0;bottom:0;z-index:4;background:var(--card);border-top:1px solid var(--line);padding:10px 12px calc(10px + env(safe-area-inset-bottom))}
 #bar .row{max-width:1100px;margin:0 auto}#bar .grow{flex:1}
@@ -1860,7 +2052,7 @@ const I18N={
  appName:'重複圖片清理',settings:'設定',permTitle:'需要檔案存取權限',permText:'為了讀取手機裡的圖片並把重複的移到回收區，請在系統設定中允許「所有檔案存取權」。',permBtn:'前往授權',
  folder:'要掃描的資料夾',pathPh:'選擇或輸入資料夾路徑',browse:'瀏覽',range:'相似範圍',strict:'嚴格',normal:'標準',loose:'寬鬆',cancel:'取消',scan:'開始掃描',ok:'確定',
  th_6:'只列出幾乎一模一樣的圖片，最不容易誤判',th_10:'建議設定：重複、低畫質版與明顯的差分都會列出',th_14:'連構圖相近的圖片也列出，需要自己多檢查',
- k_keep:'建議保留',k_exact:'完全相同',k_same:'同圖低畫質',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整體相似',k_rotated:'旋轉／鏡像',lg_keep:'依保留規則選出',lg_safe:'可放心刪',lg_check:'請自己確認',
+ k_keep:'建議保留',k_exact:'完全相同',k_same:'同圖低畫質',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整體相似',k_rotated:'旋轉／鏡像',k_shared:'分享的圖片',lg_keep:'依保留規則選出',lg_safe:'可放心刪',lg_check:'請自己確認',
  restore:'全部還原',empty:'永久刪除',prev:'上一頁',next:'下一頁',language:'語言',version:'版本號碼',checkUpdate:'檢查更新',install:'下載並安裝',
  suggest:'勾選建議項',clear:'清除',toTrash:'移到回收區',vcmp:'切換對照圖',vslide:'疊圖比對',vsingle:'單張檢視',vsel:'勾選 / 取消',vup:'超解析度',close:'關閉',thisOne:'這張',refOne:'對照',
  sc_pictures:'圖片',sc_camera:'相機',sc_download:'下載',sc_screenshots:'截圖',sc_all:'全部檔案',sc_desktop:'桌面',sc_home:'家目錄',
@@ -1901,7 +2093,7 @@ const I18N={
  appName:'重复图片清理',settings:'设置',permTitle:'需要文件访问权限',permText:'为了读取手机里的图片并把重复的移到回收区，请在系统设置中允许“所有文件访问权限”。',permBtn:'前往授权',
  folder:'要扫描的文件夹',pathPh:'选择或输入文件夹路径',browse:'浏览',range:'相似范围',strict:'严格',normal:'标准',loose:'宽松',cancel:'取消',scan:'开始扫描',ok:'确定',
  th_6:'只列出几乎一模一样的图片，最不容易误判',th_10:'推荐设置：重复、低画质版与明显的差分都会列出',th_14:'连构图相近的图片也列出，需要自己多检查',
- k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',k_rotated:'旋转／镜像',lg_keep:'按保留规则选出',lg_safe:'可放心删',lg_check:'请自己确认',
+ k_keep:'建议保留',k_exact:'完全相同',k_same:'同图低画质',k_variant:'差分／局部不同',k_variantShort:'差分',k_similar:'整体相似',k_rotated:'旋转／镜像',k_shared:'分享的图片',lg_keep:'按保留规则选出',lg_safe:'可放心删',lg_check:'请自己确认',
  restore:'全部还原',empty:'永久删除',prev:'上一页',next:'下一页',language:'语言',version:'版本号',checkUpdate:'检查更新',install:'下载并安装',
  suggest:'勾选建议项',clear:'清除',toTrash:'移到回收区',vcmp:'切换对照图',vslide:'叠图比对',vsingle:'单张查看',vsel:'勾选 / 取消',vup:'超分辨率',close:'关闭',thisOne:'这张',refOne:'对照',
  sc_pictures:'图片',sc_camera:'相机',sc_download:'下载',sc_screenshots:'截图',sc_all:'全部文件',sc_desktop:'桌面',sc_home:'主目录',
@@ -1942,7 +2134,7 @@ const I18N={
  appName:'Duplicate Image Cleaner',settings:'Settings',permTitle:'File access needed',permText:'To read your images and move duplicates to the trash folder, please allow "All files access" in system settings.',permBtn:'Grant access',
  folder:'Folder to scan',pathPh:'Choose or type a folder path',browse:'Browse',range:'Similarity',strict:'Strict',normal:'Normal',loose:'Loose',cancel:'Cancel',scan:'Start scan',ok:'OK',
  th_6:'Only near-identical images; fewest false matches',th_10:'Recommended: duplicates, lower-quality copies and clear variants',th_14:'Also lists images with similar composition; review carefully',
- k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',k_rotated:'Rotated / mirrored',lg_keep:'chosen by keep rule',lg_safe:'safe to delete',lg_check:'check yourself',
+ k_keep:'Keep',k_exact:'Identical',k_same:'Lower-quality copy',k_variant:'Variant / partial edit',k_variantShort:'Variant',k_similar:'Similar',k_rotated:'Rotated / mirrored',k_shared:'Shared image',lg_keep:'chosen by keep rule',lg_safe:'safe to delete',lg_check:'check yourself',
  restore:'Restore all',empty:'Delete forever',prev:'Previous',next:'Next',language:'Language',version:'Version',checkUpdate:'Check for updates',install:'Download & install',
  suggest:'Select suggested',clear:'Clear',toTrash:'Move to trash',vcmp:'Show reference',vslide:'Overlay compare',vsingle:'Single view',vsel:'Select / unselect',vup:'Upscale',close:'Close',thisOne:'This',refOne:'Reference',
  sc_pictures:'Pictures',sc_camera:'Camera',sc_download:'Downloads',sc_screenshots:'Screenshots',sc_all:'All files',sc_desktop:'Desktop',sc_home:'Home',
@@ -1983,7 +2175,7 @@ const T=new URLSearchParams(location.search).get('t'),$=s=>document.querySelecto
 const KIND={keep:'k_keep',exact:'k_exact',same:'k_same',variant:'k_variant',similar:'k_similar',rotated:'k_rotated'};
 const RULES=['resolution','size','oldest','newest'],CELL={s:'104px',m:'150px',l:'220px'};
 let L='zh-Hant',langLoaded=false,sel=new Map(),page=0,total=0,timer=null,files=new Map(),view=null,last=false,busy=false,releases='',dlgResolve=null,
- stateCache={},lastUpd=null,chipData=[],cfg={},upItems=[],upSel=new Set(),upOpt={model:'realcugan',scale:2,denoise:'low'},jobWasRunning=false,fpResolve=null,fpPath='',menuResolve=null,groupInfo={},cPage=0,cTotal=0,cLast=false,cDir='',lastModel=null;
+ stateCache={},lastUpd=null,chipData=[],cfg={},upItems=[],upSel=new Set(),upOpt={model:'realcugan',scale:2,denoise:'low'},jobWasRunning=false,fpResolve=null,fpPath='',menuResolve=null,groupInfo={},cPage=0,cTotal=0,cLast=false,cDir='',lastModel=null,rev=null,pollFails=0,shareWait='';
 function detectLang(){const n=(navigator.language||'').toLowerCase();if(n.startsWith('zh'))return /cn|sg|hans/.test(n)?'zh-Hans':'zh-Hant';return n?'en':'zh-Hant'}
 function t(k,a){let s=(I18N[L]&&I18N[L][k])||I18N['zh-Hant'][k]||k;if(a)for(const x in a)s=s.split('{'+x+'}').join(a[x]);return s}
 const mb=n=>n>=1073741824?(n/1073741824).toFixed(2)+' GB':(n/1048576).toFixed(n<10485760?2:1)+' MB';
@@ -2040,15 +2232,16 @@ function closeFp(v){$('#fp').hidden=true;const r=fpResolve;fpResolve=null;if(r)r
 // ── 勾選與檢視 ──
 function paintSel(){let n=0;for(const s of sel.values())n+=s;$('#sel').textContent=sel.size?t('selN',{n:sel.size,size:mb(n)}):t('selNone');$('#trash').disabled=!sel.size;
  for(const c of document.querySelectorAll('.item')){const on=sel.has(+c.dataset.id);c.classList.toggle('on',on);c.querySelector('input').checked=on}}
-function toggle(f,on){if(on===undefined)on=!sel.has(f.id);on?sel.set(f.id,f.size):sel.delete(f.id);paintSel()}
+const kindOf=f=>f.external?'k_shared':KIND[f.kind];
+function toggle(f,on){if(f.external)return;if(on===undefined)on=!sel.has(f.id);on?sel.set(f.id,f.size):sel.delete(f.id);paintSel()}
 function openView(f){view={f,alt:false,slide:false,x:50};$('#view').hidden=false;paintView()}
 function paintView(){const ref=files.get(view.f.partner),f=view.alt&&ref?ref:view.f;
  $('#vinfo').textContent=view.slide&&ref?`${t('thisOne')}：${view.f.w}×${view.f.h}　${t('refOne')}：${ref.w}×${ref.h}\n${view.f.rel}`
-  :`${view.alt?t('compare'):''}${f.char?'':t(KIND[f.kind])+'　'}${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
+  :`${view.alt?t('compare'):''}${f.char?'':t(kindOf(f))+'　'}${f.w}×${f.h}　${mb(f.size)}${sel.has(f.id)?'　'+t('checked'):''}\n${f.rel}`;
  $('#vsingle').hidden=view.slide;$('#vcmpBox').hidden=!view.slide;
  if(view.slide&&ref){$('#vA').src=src('full',view.f.id);$('#vB').src=src('full',ref.id);paintSlide()}else $('#vsingle').src=src('full',f.id);
  $('#vcmp').hidden=!ref||view.slide;$('#vslide').hidden=!ref;$('#vslide').textContent=view.slide?t('vsingle'):t('vslide');
- $('#vup').hidden=!stateCache.canUpscale||view.slide||!!f.char;$('#vsel').hidden=!!f.char}
+ $('#vup').hidden=!stateCache.canUpscale||view.slide||!!f.char||!!f.external;$('#vsel').hidden=!!f.char||!!f.external}
 function paintSlide(){const x=view.x;$('#vB').style.clipPath=`inset(0 0 0 ${x}%)`;$('#vline').style.left=x+'%';$('#vknob').style.left=x+'%'}
 function slideAt(e){const r=$('#vcmpBox').getBoundingClientRect();view.x=Math.max(0,Math.min(100,(e.clientX-r.left)/r.width*100));paintSlide()}
 {const box=$('#vcmpBox');let drag=false;box.addEventListener('pointerdown',e=>{drag=true;box.setPointerCapture(e.pointerId);slideAt(e)});
@@ -2058,10 +2251,10 @@ async function loadGroups(){const d=await api(`/api/groups?offset=${page*PER}&li
  files=new Map();const box=$('#groups');box.replaceChildren();
  if(!total&&['done','loaded'].includes(stateCache.message))box.append(el('div',{className:'card empty',textContent:t(d.all?'noMatch':'noDup')}));
  d.groups.forEach((g,i)=>{const grid=el('div',{className:'grid'});const pos=new Map(g.files.map((f,k)=>[f.id,k+1]));
-  g.files.forEach((f,k)=>{f.partner=f.ref_id||(g.files.find(x=>x.ref_id===f.id)||{}).id;files.set(f.id,f);const cb=el('input',{type:'checkbox',onchange:e=>toggle(f,e.target.checked)});
+  g.files.forEach((f,k)=>{f.partner=f.ref_id||(g.files.find(x=>x.ref_id===f.id)||{}).id;files.set(f.id,f);const cb=el('input',{type:'checkbox',disabled:!!f.external,onchange:e=>toggle(f,e.target.checked)});
    const ref=f.ref_id&&pos.has(f.ref_id)?t('refN',{n:pos.get(f.ref_id)}):'';
    const card=el('div',{className:'item'},el('img',{src:src('thumb',f.id),loading:'lazy',onclick:()=>openView(f)}),
-    el('label',null,cb,`${k+1}. `,el('span',{className:'tag '+f.kind,textContent:t(KIND[f.kind])}),el('div',{className:'dim',textContent:`${ref}${f.w}×${f.h}・${mb(f.size)}`}),el('div',{className:'dim',textContent:f.rel})));
+    el('label',null,cb,`${k+1}. `,el('span',{className:'tag '+(f.external?'shared':f.kind),textContent:t(kindOf(f))}),el('div',{className:'dim',textContent:`${ref}${f.w}×${f.h}・${mb(f.size)}`}),el('div',{className:'dim',textContent:f.rel})));
    card.dataset.id=f.id;grid.append(card)});
   box.append(el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:t('groupN',{n:page*PER+i+1,c:g.files.length}),style:'flex:1'}),
    el('button',{textContent:t('notDup'),className:'small',hidden:g.files.every(f=>f.kind==='keep'||f.kind==='exact'),onclick:run(async()=>{await api('/api/ignore',{gid:g.gid});for(const f of g.files)sel.delete(f.id);await refresh()})})),grid))});
@@ -2103,7 +2296,7 @@ async function loadChars(){const d=await api(`/api/chars?offset=${cPage*PER}&lim
    grid.replaceChildren(...list.map(f=>faceImg({...f,char:true})));more.textContent=open?t('cLess'):t('cAll',{n:g.count})});
   return el('div',{className:'card'},el('div',{className:'row'},el('b',{textContent:t('cGroupN',{n:g.index+1,c:g.count}),style:'flex:1'}),more),grid)}));
  $('#cPager').hidden=cTotal<=PER;$('#cPageN').textContent=`${cPage+1} / ${Math.max(1,Math.ceil(cTotal/PER))}`;$('#cPrev').disabled=!cPage;$('#cNext').disabled=(cPage+1)*PER>=cTotal}
-async function startChars(){const p=charDir();if(!p)return tell(t('needFolder'));await api('/api/chars',{path:p});cPage=0;cLast=true;$('#cGroups').replaceChildren();$('#cPager').hidden=true;await poll()}
+async function startChars(){const p=charDir();if(!p)return tell(t('needFolder'));await api('/api/chars',{path:p});cPage=0;cLast=true;$('#cGroups').replaceChildren();$('#cPager').hidden=true;await tick()}
 // ── 狀態 ──
 function paintState(s){$('#ver').textContent=APP?APP.version():s.version;
  $('#status').hidden=!s.root;$('#cancel').hidden=!s.scanning||s.phase==='load';$('#scan').disabled=s.scanning;$('#prog').hidden=!s.scanning;
@@ -2116,14 +2309,17 @@ function paintState(s){$('#ver').textContent=APP?APP.version():s.version;
  $('#bar').hidden=s.scanning||!s.groups||current!=='home';if(current==='settings')paintStats();if(current==='upscale')paintJob();if(current==='chars')paintChars()}
 async function poll(){const s=await api('/api/state');stateCache=s;releases=s.releases;cfg=s.settings;
  if(!langLoaded){langLoaded=true;L=cfg.lang||detectLang();applyCfg();applyLang();if(APP)try{APP.setLanguage(L)}catch(e){}}
+ if(rev!==null&&rev!==s.rev){sel.clear();page=0;last=true;$('#view').hidden=true}rev=s.rev;   // 清單已換過一批（例如背景掃描），畫面上的舊編號作廢
  if(s.root&&!$('#path').value)$('#path').value=s.root;paintState(s);
  const working=s.scanning||!!(s.job&&s.job.running)||s.char.running;
  if(APP&&working!==busy){busy=working;try{APP.setBusy(busy)}catch(e){}}
  if(s.job&&!s.job.running&&jobWasRunning){jobWasRunning=false;scanMedia(s.job.changed)}
  if(s.job&&s.job.running)jobWasRunning=true;
- clearTimeout(timer);if(working)timer=setTimeout(run(poll),700);
+ clearTimeout(timer);if(working)timer=setTimeout(tick,700);
  if(s.scanning)$('#filters').hidden=true;else if(last||!$('#groups').childElementCount)await loadGroups();last=s.scanning;
  if(!s.char.running&&(cLast||(s.char.groups&&!$('#cGroups').childElementCount)))await loadChars();cLast=s.char.running}
+// 輪詢偶爾失敗（例如手機一時忙不過來）時再試幾次，否則進度會永遠停在那裡
+async function tick(){try{await poll();pollFails=0}catch(e){if(++pollFails<6)timer=setTimeout(tick,1500);else{pollFails=0;tell(errText(e))}}}
 async function refresh(){await poll();await loadGroups()}
 function checkPerm(){if(!APP)return true;const ok=APP.hasStorage();$('#perm').hidden=ok;$('#pick').hidden=!ok;if(ok&&!chipData.length)run(loadChips)();return ok}
 // ── 設定頁 ──
@@ -2167,9 +2363,11 @@ function paintUpdate(d){lastUpd=d;const p=$('#updProg');p.hidden=d.state!=='down
  else if(d.state==='error')m=t('u_error',{m:t('ue_'+(d.code||'unknown'),{d:d.detail||''})});
  $('#updMsg').textContent=m}
 // ── 分享進來的圖片 ──
-async function handleShare(path){if(!path)return;show('home');const root=$('#path').value.trim()||stateCache.root||'/storage/emulated/0';
- $('#path').value=root;sel.clear();page=0;$('#groups').replaceChildren();last=true;await api('/api/share',{path,root});await poll()}
-window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='model')run(onModel)(d||{});if(name==='resume'){checkPerm();run(poll)()}if(name==='share')run(handleShare)(d&&d.path)};
+async function handleShare(path){if(!path)return;show('home');if(!checkPerm()){shareWait=path;return}const root=$('#path').value.trim()||stateCache.root||'/storage/emulated/0';
+ $('#path').value=root;sel.clear();page=0;$('#groups').replaceChildren();last=true;await api('/api/share',{path,root});await tick()}
+window.appEvent=(name,d)=>{if(name==='update')paintUpdate(d||{});if(name==='model')run(onModel)(d||{});if(name==='resume'){const ok=checkPerm();run(async()=>{await tick();if(ok&&shareWait){const p=shareWait;shareWait='';await handleShare(p)}})()}if(name==='share'&&langLoaded)run(takeShare)()};
+// 分享的路徑只從 App 取一次（取走就清掉），不會重複處理
+async function takeShare(){if(APP&&APP.takeShare)await handleShare(APP.takeShare())}
 window.appBack=()=>{if(!$('#dlg').hidden){closeDlg(false);return true}if(!$('#menu').hidden){closeMenu();return true}if(!$('#fp').hidden){closeFp(null);return true}
  if(!$('#view').hidden){if(view&&view.slide){view.slide=false;paintView();return true}$('#view').hidden=true;return true}
  if(current!=='home'){show(current==='about'?'settings':current==='chars'||current==='upscale'?'home':homeTab);return true}if(!$('#dirs').hidden){$('#dirs').hidden=true;return true}return false};
@@ -2204,14 +2402,14 @@ for(const b of document.querySelectorAll('#upModel button'))b.onclick=()=>{upOpt
 for(const b of document.querySelectorAll('#upScale button'))b.onclick=()=>{upOpt.scale=+b.dataset.v;paintUpscale()};
 for(const b of document.querySelectorAll('#upDenoise button'))b.onclick=()=>{upOpt.denoise=b.dataset.v;paintUpscale()};
 $('#upAll').onclick=()=>{upSel=upSel.size===upItems.length?new Set():new Set(upItems.map(x=>x.id));paintUpscale()};
-$('#upStart').onclick=run(async()=>{if(!upSel.size)return tell(t('upNone'));await api('/api/upscale',{ids:[...upSel],...upOpt});jobWasRunning=true;await poll()});
+$('#upStart').onclick=run(async()=>{if(!upSel.size)return tell(t('upNone'));await api('/api/upscale',{ids:[...upSel],...upOpt});jobWasRunning=true;await tick()});
 $('#upCancel').onclick=run(()=>api('/api/upscale/cancel',{}));
 $('#permBtn').onclick=()=>APP&&APP.requestStorage();
 $('#upd').onclick=()=>{if(APP)APP.checkUpdate();else{window.open(releases,'_blank');$('#updMsg').textContent=t('u_browser')}};
 $('#inst').onclick=()=>{$('#inst').disabled=true;APP.installUpdate()};
 $('#browse').onclick=run(()=>$('#dirs').hidden?browse($('#path').value):($('#dirs').hidden=true));
 $('#scan').onclick=run(async()=>{if(!$('#path').value.trim())return tell(t('needFolder'));await api('/api/scan',{path:$('#path').value.trim(),threshold:cfg.threshold||10});
- sel.clear();page=0;$('#dirs').hidden=true;$('#groups').replaceChildren();$('#pager').hidden=true;last=true;await poll()});
+ sel.clear();page=0;$('#dirs').hidden=true;$('#groups').replaceChildren();$('#pager').hidden=true;last=true;await tick()});
 $('#cancel').onclick=run(()=>api('/api/cancel',{}));
 $('#suggest').onclick=run(async()=>{const d=await api('/api/suggested');for(const [id,s] of d.files)sel.set(id,s);paintSel();if(!d.files.length)tell(t('noSafe'))});
 $('#clear').onclick=()=>{sel.clear();paintSel()};
@@ -2230,7 +2428,7 @@ $('#vslide').onclick=()=>{view.slide=!view.slide;view.alt=false;view.x=50;paintV
 $('#vsel').onclick=()=>{const ref=files.get(view.f.partner);toggle(view.alt&&ref?ref:view.f);paintView()};
 $('#vup').onclick=()=>{const ref=files.get(view.f.partner),f=view.alt&&ref?ref:view.f;$('#view').hidden=true;openUpscale([f])};
 L=detectLang();applyLang();if(checkPerm()&&!APP)run(loadChips)();
-run(async()=>{await poll();if(APP&&APP.takeShare){const p=APP.takeShare();if(p)await handleShare(p)}})();
+run(async()=>{await poll();await takeShare()})();
 </script></body></html>"""
 
 
@@ -2317,15 +2515,14 @@ def make_handler(app, token):
                         return self.send(200, list_dirs(q.get("path", [""])[0]))
                     if p == "/api/suggested":
                         with app.lock:                    # 有篩選時只勾選看得到的群組
-                            out = [(f["id"], f["size"]) for _, g in app.view_groups()[0]
-                                   for f in g if f["kind"] in ("exact", "same")]
+                            out = [(f["id"], f["size"]) for _, g in app.view_groups()[0] for f in g if is_safe(f)]
                         return self.send(200, {"files": out})
                     if p == "/api/groups":
                         off, lim = int(q["offset"][0]), int(q["limit"][0])
-                        keys = ("id", "ref_id", "kind", "rel", "w", "h", "size")
+                        keys = ("id", "ref_id", "kind", "rel", "w", "h", "size", "external")
                         with app.lock:
                             items, kind, folder = app.view_groups()
-                            page = [{"gid": gid, "files": [{k: f[k] for k in keys} for f in g]}
+                            page = [{"gid": gid, "files": [{k: f.get(k) for k in keys} for f in g]}
                                     for gid, g in items[off:off + lim]]
                             return self.send(200, {"total": len(items), "all": len(app.groups), "groups": page,
                                                    "kind": kind, "dir": folder})
@@ -2394,6 +2591,9 @@ def main():
     ap.add_argument("--db", default=os.path.join(os.path.expanduser("~"), ".imgdedup.db"))
     ap.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 2))
     args = ap.parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")     # 非中文的 Windows 主控台印不出中文時不要當掉
 
     url, app, server = start_server(args.db, port=args.port, workers=args.workers)
     if args.folder:
@@ -2449,20 +2649,38 @@ def android_background_scan(db_path, version):
         return json.dumps({"skipped": "off"})
     if time.time() - app.last_active < 600:
         return json.dumps({"skipped": "inUse"})       # 有人正在用介面，不要打斷
+    app.background = True
     try:
         app.start_scan(root, cfg["threshold"])
+        while app.scanning:
+            time.sleep(1)
     except UserError as e:
         return json.dumps({"skipped": e.code})
-    while app.scanning:
-        time.sleep(1)
+    finally:
+        app.background = False
     with app.lock:
-        sug = sum(1 for g in app.groups.values() for f in g if f["kind"] in ("exact", "same"))
-        return json.dumps({"groups": len(app.groups), "suggested": sug, "message": app.message})
+        message = app.message
+        if message != "done" and not app.scanning:       # 被系統中斷：把上次的結果載回來，不要讓畫面變成空的
+            app.root = None
+        else:
+            sug = sum(1 for g in app.groups.values() for f in g if is_safe(f))
+            return json.dumps({"groups": len(app.groups), "suggested": sug, "message": message})
+    app.load_results()
+    with app.lock:
+        app.root = app.root or root
+    return json.dumps({"skipped": message})
 
 
 def android_cancel_background():
-    if _APP is not None and _APP.scanning:
+    """系統要求停止背景掃描（例如拔掉充電線）。使用者自己按的掃描不受影響"""
+    if _APP is not None and _APP.background:
         _APP.cancel.set()
+
+
+def android_working():
+    """前景服務用來判斷工作是否結束（網頁被關掉時沒有人會通知它）"""
+    app = _APP
+    return bool(app and (app.scanning or app.char["running"] or (app.job and app.job["running"])))
 
 
 if __name__ == "__main__":

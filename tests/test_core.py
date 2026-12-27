@@ -2,6 +2,7 @@
 
 執行：python tests/test_core.py
 """
+import json
 import os
 import shutil
 import sys
@@ -57,6 +58,8 @@ def check(groups):
 
 def check_dir_cache(root, db):
     """資料夾沒變就不重新讀；新增、刪除檔案要反映出來；只有大小相同的檔案才算 SHA-256"""
+    for d in (root, os.path.join(root, "sub")):
+        os.utime(d, (1_700_000_000, 1_700_000_000))        # 剛變動過的資料夾不會記住清單，先把時間往前調
     files, _, groups = run(root, db)
     shas = {os.path.basename(f["rel"]): f["sha"] for f in files}
     assert shas["a.png"] == shas["a_copy.png"] and not shas["a.png"].startswith("u:")
@@ -207,6 +210,269 @@ def check_chars(root, db):
     assert m.cluster_features(np.zeros((0, m.CCIP_DIM)), 0.1) == []
 
 
+# ───────── 以前出過的問題 ─────────
+
+def picture(seed, size=(700, 900)):
+    small = np.random.default_rng(seed).integers(0, 256, (9, 7, 3), dtype=np.uint8)
+    return Image.fromarray(small).resize(size, Image.BICUBIC)
+
+
+class Box:
+    """一個暫存的掃描資料夾和 App"""
+
+    def __init__(self, tmp, name):
+        self.dir = os.path.join(tmp, name)
+        self.root = os.path.join(self.dir, "imgs")
+        os.makedirs(self.root)
+        self.app = self.reopen()
+
+    def reopen(self):
+        self.app = m.App(os.path.join(self.dir, "x.db"), 2)
+        self.app.ready.wait(30)
+        return self.app
+
+    def path(self, *names):
+        return os.path.join(self.root, *names)
+
+    def wait(self):
+        while self.app.scanning:
+            time.sleep(0.02)
+        return list(self.app.groups.values())
+
+    def scan(self):
+        self.app.start_scan(self.root, 10)
+        return self.wait()
+
+    def share(self, path):
+        self.app.find_similar(path, self.root)
+        return self.wait()
+
+    def trash_files(self):
+        return [n for _, _, names in os.walk(self.path(m.TRASH)) for n in names if n.endswith(("png", "jpg"))]
+
+
+def check_share(tmp):
+    """分享進來的暫存檔不能當成「保留」，也不能被移走或蓋掉同名檔"""
+    box = Box(tmp, "share")
+    im = picture(1)
+    im.save(box.path("a_very_long_original_name.png"))
+    os.makedirs(os.path.join(box.dir, "cache"))
+    temp = os.path.join(box.dir, "cache", "s.png")
+    im.save(temp)
+    (g,) = box.share(temp)
+    assert g[0]["path"].endswith("original_name.png") and g[0]["kind"] == "keep", g
+    assert g[1]["external"] and not any(m.is_safe(f) for f in g)
+    assert box.app.state()["suggested"] == 0
+    assert box.app.move_to_trash([g[1]["id"]], True)["moved"] == 0 and os.path.exists(temp)
+    assert box.app.move_to_trash([g[0]["id"]], False) == {"needConfirm": 1}, "剩下的只有暫存檔，等於一張都不留"
+
+    im.save(box.path("s.png"))                               # 掃描資料夾裡有同名檔
+    (g,) = box.share(temp)
+    r = box.app.move_to_trash([f["id"] for f in g], True)
+    assert r["moved"] == 2 and len(box.trash_files()) == 2 and os.path.exists(temp), r
+    # 在掃描資料夾裡、但清單沒列出來的圖（被排除的資料夾）要記住正確的相對路徑
+    os.makedirs(box.path("skip"))
+    im.save(box.path("skip", "x.png"))
+    im.save(box.path("y.png"))
+    box.app.set_settings({"excludes": [box.path("skip")]})
+    (g,) = box.share(box.path("skip", "x.png"))
+    assert {f["rel"] for f in g} == {os.path.join("skip", "x.png"), "y.png"} and not any(f["external"] for f in g
+                                                                                        if "external" in f)
+
+
+def check_trash_log(tmp):
+    """紀錄檔壞一行，其他檔案仍要能還原；上次寫到一半中斷也不會弄壞下一筆"""
+    box = Box(tmp, "trash")
+    for name in "abc":
+        picture(2).save(box.path(name + ".png"))
+    (g,) = box.scan()
+    log = box.path(m.TRASH, "manifest.jsonl")
+    box.app.move_to_trash([g[1]["id"]], False)
+    with open(log, "a", encoding="utf-8") as f:
+        f.write('{"orig": "half')
+    box.app.move_to_trash([g[2]["id"]], False)
+    assert len(box.app.read_manifest()) == 2 == box.app.state()["trash"]
+    r = box.app.restore()
+    assert r["restored"] == 2 and sorted(os.listdir(box.root))[-3:] == ["a.png", "b.png", "c.png"], r
+    # 有一個搬不回去時，其他的照樣還原，搬不回去的留在紀錄裡
+    (g,) = box.scan()
+    box.app.move_to_trash([g[1]["id"], g[2]["id"]], False)
+    real = os.rename
+
+    def flaky(src, dst):
+        if dst.endswith(g[1]["rel"]):
+            raise PermissionError("busy")
+        real(src, dst)
+    os.rename = flaky
+    try:
+        r = box.app.restore()
+    finally:
+        os.rename = real
+    assert (r["restored"], r["skipped"]) == (1, 1) and len(box.app.read_manifest()) == 1, r
+    assert box.app.restore()["restored"] == 1
+    # 過期清理
+    (g,) = box.scan()
+    box.app.move_to_trash([g[1]["id"]], False)
+    assert box.app.purge_trash(box.root) == 0 and box.app.purge_trash(box.root, days=-1) == 1
+    assert not box.app.read_manifest() and not box.trash_files()
+    before = box.app.stats()["deletedBytes"]
+    (g,) = box.scan()
+    size = g[1]["size"]
+    box.app.move_to_trash([g[1]["id"]], False)
+    box.app.empty_trash()
+    assert box.app.stats()["deletedBytes"] == before + size, "統計不能把紀錄檔算進去"
+
+
+def check_last_copy(tmp):
+    """保留的那張已經被別的 App 刪掉時，移走剩下的要先警告"""
+    box = Box(tmp, "last")
+    picture(3).save(box.path("a.png"))
+    picture(3).save(box.path("b.png"))
+    (g,) = box.scan()
+    os.remove(g[0]["path"])
+    assert box.app.move_to_trash([g[1]["id"]], False) == {"needConfirm": 1}
+
+
+def check_edited(tmp):
+    """直接改寫內容的檔案（資料夾時間不變），重新掃描後不能再說它是重複的"""
+    box = Box(tmp, "edited")
+    picture(4).save(box.path("a.png"))
+    picture(4).save(box.path("b.png"))
+    os.utime(box.root, (1_700_000_000, 1_700_000_000))
+    assert len(box.scan()) == 1
+    with open(box.path("b.png"), "r+b") as f:
+        f.truncate(0)
+        picture(5).save(f, "PNG")
+    os.utime(box.root, (1_700_000_000, 1_700_000_000))
+    assert box.scan() == []
+    # AI 差異值也不能沿用舊內容的結果
+    f = {"path": "p", "sha": "u:p", "size": 1, "mtime": 1}
+    assert m.content_key(f) != m.content_key({**f, "mtime": 2}) and m.content_key({**f, "sha": "ab"}) == "ab"
+
+
+def check_ignored(tmp):
+    """標記「不是重複」後，之後加入大小相同的檔案、或清除快取，標記都要有效"""
+    box = Box(tmp, "ignored")
+    picture(6).save(box.path("a.png"))
+    picture(6).save(box.path("b.jpg"), quality=60)
+    assert len(box.scan()) == 1
+    box.app.ignore_group(next(iter(box.app.groups)))
+    Image.new("RGB", (9, 9)).save(box.path("c.png"))
+    with open(box.path("c.png"), "ab") as f:
+        f.write(b"\0" * (os.path.getsize(box.path("b.jpg")) - f.tell()))
+    assert box.scan() == []
+    box.app.clear_cache()
+    assert box.scan() == []
+
+
+def check_db_not_locked(tmp):
+    """掃描（算 SHA-256）期間仍然可以改設定"""
+    box = Box(tmp, "lock")
+    for i in range(6):
+        picture(7).save(box.path(f"{i}.png"))
+    real = m.file_sha
+    m.file_sha = lambda p: (time.sleep(0.4), real(p))[1]
+    try:
+        box.app.start_scan(box.root, 10)
+        while box.app.phase != "hash":
+            time.sleep(0.01)
+        time.sleep(0.5)
+        start = time.monotonic()
+        box.app.set_settings({"thumb": "l"})
+        took = time.monotonic() - start
+        assert box.app.scanning and took < 0.3, took
+        box.wait()
+    finally:
+        m.file_sha = real
+
+
+def check_bad_names(tmp):
+    """檔名編碼異常的資料夾不能讓整次掃描失敗"""
+    if os.name == "nt" or sys.platform == "darwin":
+        return
+    box = Box(tmp, "names")
+    os.makedirs(os.path.join(os.fsencode(box.root), b"\xff\xfe"))
+    picture(8).save(box.path("a.png"))
+    box.scan()
+    assert box.app.message == "done", box.app.message_args
+
+
+def check_formats(tmp):
+    """16 位元灰階、透明圖、壞掉的 EXIF"""
+    p = os.path.join(tmp, "g16.png")
+    a = np.tile(np.linspace(0, 65535, 300, dtype=np.uint16), (200, 1))
+    Image.fromarray(a).save(p)
+    px = np.asarray(m.load_rgb(p, 384)[0])
+    assert px[0, 0, 0] == 0 and 120 < px[0, 150, 0] < 135 and px[0, -1, 0] == 255, px[0, ::50, 0]
+    deep = np.asarray(m.to_8bit(Image.fromarray(a.astype(np.int32))))
+    assert 120 < deep[0, 150] < 135 and m.to_8bit(Image.new("L", (2, 2), 9)).getpixel((0, 0)) == 9
+
+    class Up:
+        def upscale(self, rgb, w, h, model, scale, noise):
+            return Image.frombytes("RGB", (w, h), rgb).resize((w * scale, h * scale)).tobytes()
+    out = m.upscale_file(Up(), p, "waifu2x", 2, 1)
+    with Image.open(out) as im:
+        assert im.size == (600, 400) and 120 < im.getpixel((300, 10))[0] < 135
+    # 存檔失敗不能留下半張圖
+    real = Image.Image.save
+
+    def broken(self, dest, *a, **k):
+        with open(dest, "wb") as f:
+            f.write(b"half")
+        raise OSError("No space left on device")
+    Image.Image.save = broken
+    try:
+        m.upscale_file(Up(), p, "realcugan", 2, 1)
+        raise AssertionError("應該要失敗")
+    except OSError:
+        pass
+    finally:
+        Image.Image.save = real
+    assert not [n for n in os.listdir(tmp) if "realcugan" in n]
+
+    # 可能透明的圖不用系統縮圖（縮圖是 JPEG，透明處會變黑）
+    class Thumbs:
+        calls = 0
+
+        def get(self, path, size):
+            Thumbs.calls += 1
+    rgba, rgb = os.path.join(tmp, "t.png"), os.path.join(tmp, "o.png")
+    Image.new("RGBA", (300, 300), (9, 200, 30, 0)).save(rgba)
+    picture(9).save(rgb)
+    assert m.analyze(rgba, Thumbs())["alpha"] == 1 and Thumbs.calls == 0
+    m.analyze(rgb, Thumbs())
+    assert Thumbs.calls == 1
+
+
+def check_background(tmp):
+    """背景掃描被系統中斷時，上次的結果要載回來；網頁要知道清單換過了"""
+    box = Box(tmp, "bg")
+    picture(10).save(box.path("a.png"))
+    picture(10).save(box.path("b.png"))
+    box.scan()
+    box.app.set_settings({"autoScan": True})
+    saved = m._APP
+    m._APP = box.app
+    m.android_cancel_background()                      # 不是背景掃描：不能取消使用者自己的掃描
+    assert not box.app.cancel.is_set() and not m.android_working()
+    db, real = box.app.db_path, m.collect
+    try:
+        rev = box.app.rev
+        out = json.loads(m.android_background_scan(db, "9"))
+        assert out["groups"] == 1 and box.app.rev > rev, out
+
+        def interrupted(*a, **k):
+            assert m.android_working()
+            m.android_cancel_background()
+            return real(*a, **k)
+        m.collect = interrupted
+        out = json.loads(m.android_background_scan(db, "9"))
+        assert out == {"skipped": "cancelled"} and len(box.app.groups) == 1 and box.app.message == "loaded", out
+    finally:
+        m.collect, m._APP = real, saved
+        m.IS_ANDROID = False
+
+
 def main():
     tmp = tempfile.mkdtemp()
     try:
@@ -229,6 +495,9 @@ def main():
         check_ai(root, os.path.join(tmp, "d.db"))
         check_views(root, os.path.join(tmp, "e.db"))
         check_chars(root, os.path.join(tmp, "f.db"))
+        for check_more in (check_share, check_trash_log, check_last_copy, check_edited, check_ignored,
+                           check_db_not_locked, check_bad_names, check_formats, check_background):
+            check_more(tmp)
         print("全部測試通過")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -137,8 +137,14 @@ class Updater {
             return;
         }
         if (Build.VERSION.SDK_INT >= 26 && !act.getPackageManager().canRequestPackageInstalls()) {
-            act.runOnUiThread(() -> act.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + act.getPackageName()))));
+            act.runOnUiThread(() -> {
+                try {
+                    act.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:" + act.getPackageName())));
+                } catch (RuntimeException e) {
+                    fail(e);
+                }
+            });
             try {
                 send("needPermission", new JSONObject().put("canInstall", true));
             } catch (Exception ignored) {
@@ -177,9 +183,11 @@ class Updater {
         return prefs().getLong(KEY_ID, -1);
     }
 
-    private void forget(long id, boolean remove) {
+    /** 這筆下載由誰收尾：只有第一個執行緒會拿到 true，避免跳出兩次安裝畫面 */
+    private synchronized boolean claim(long id) {
+        if (activeId() != id) return false;
         prefs().edit().remove(KEY_ID).apply();
-        if (remove) dm().remove(id);       // 也會刪掉已下載的檔案
+        return true;
     }
 
     /** App 切到背景時停止輪詢（下載本身由系統繼續）；回來時 resume() 會接上 */
@@ -195,12 +203,13 @@ class Updater {
     private synchronized void watch(long id) {
         final int g = ++gen;
         new Thread(() -> {
+            boolean finished = false;
             ArrayDeque<long[]> win = new ArrayDeque<>();   // {時間毫秒, 已下載位元組}
             try {
                 while (alive(g)) {
                     long[] st = query(dm(), id);
                     if (st == null) {                       // 使用者從通知列取消了
-                        forget(id, false);
+                        if (!claim(id)) return;
                         send("error", new JSONObject().put("code", "cancelled").put("detail", "")
                                 .put("canInstall", apkUrl != null));
                         return;
@@ -208,12 +217,15 @@ class Updater {
                     int status = (int) st[0];
                     long reason = st[3];
                     if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                        forget(id, false);
+                        if (!claim(id)) return;
+                        finished = true;
                         install(id);
                         return;
                     }
                     if (status == DownloadManager.STATUS_FAILED) {
-                        forget(id, true);
+                        if (!claim(id)) return;
+                        finished = true;
+                        dm().remove(id);                    // 也會刪掉沒下載完的檔案
                         throw failure(reason);
                     }
                     JSONObject j = progress(win, st);
@@ -221,7 +233,7 @@ class Updater {
                     Thread.sleep(500);
                 }
             } catch (Exception e) {
-                if (alive(g)) fail(e);
+                if (finished || alive(g)) fail(e);          // 已經收尾的下載不會再有人處理，一定要回報
             }
         }, "imgdedup-download").start();
     }
@@ -287,8 +299,14 @@ class Updater {
         Intent i = new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(uri, APK_MIME)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-        act.runOnUiThread(() -> act.startActivity(i));
-        send("installing", new JSONObject());
+        act.runOnUiThread(() -> {
+            try {
+                act.startActivity(i);
+                send("installing", new JSONObject());
+            } catch (RuntimeException e) {       // 裝置沒有可用的安裝程式
+                fail(e);
+            }
+        });
     }
 
     private File apkFile() throws UpdateError {

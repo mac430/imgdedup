@@ -17,6 +17,7 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -34,7 +35,6 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -42,6 +42,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** App 外殼：在背景啟動 Python 網頁伺服器，用 WebView 顯示介面。 */
 public class MainActivity extends ComponentActivity {
@@ -52,7 +53,7 @@ public class MainActivity extends ComponentActivity {
     private Updater updater;
     private ModelStore models;
     private boolean askedNotification;
-    private volatile String pendingShare;      // 從相簿分享進來、尚未交給網頁的圖片路徑
+    private final AtomicReference<String> pendingShare = new AtomicReference<>();   // 從相簿分享進來、尚未交給網頁的圖片路徑
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -101,6 +102,18 @@ public class MainActivity extends ComponentActivity {
                 }
                 return true;
             }
+
+            /** 網頁程序被系統回收（通常是記憶體不足）：重建畫面。不處理的話整個 App 會跟著閃退，掃描也會中斷 */
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view == web) {
+                    web = null;
+                    root.removeView(view);
+                    view.destroy();
+                    if (!isFinishing()) recreate();
+                }
+                return true;
+            }
         });
         updater = new Updater(this, this::emit);
         models = new ModelStore(this, this::emit);
@@ -109,13 +122,19 @@ public class MainActivity extends ComponentActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
+                if (web == null) {
+                    moveTaskToBack(true);
+                    return;
+                }
                 web.evaluateJavascript("window.appBack?appBack():false", v -> {
                     if (!"true".equals(v)) moveTaskToBack(true);
                 });
             }
         });
 
-        handleShareIntent(getIntent());
+        // 畫面重建或從「最近使用的 App」重新打開時，系統會再送一次舊的分享，不要重複處理
+        if (savedInstanceState == null
+                && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) handleShareIntent(getIntent());
         if (serverUrl != null) {
             web.loadUrl(serverUrl);
         } else {
@@ -132,13 +151,16 @@ public class MainActivity extends ComponentActivity {
                             .callAttr("android_start", PyBoot.dbPath(this), PyBoot.version(this)).toString();
                 }
             }
-            runOnUiThread(() -> web.loadUrl(serverUrl));
+            runOnUiThread(() -> {
+                if (web != null) web.loadUrl(serverUrl);      // 啟動期間畫面可能已經被關掉
+            });
         } catch (Throwable t) {
             runOnUiThread(() -> showMessage(night, Lang.text(this, "startFailed"), String.valueOf(t)));
         }
     }
 
     private void showMessage(boolean night, String title, String detail) {
+        if (web == null) return;
         String html = "<html><body style='margin:0;display:flex;align-items:center;justify-content:center;"
                 + "height:100vh;font-family:sans-serif;background:" + (night ? "#0f0f12;color:#eee" : "#f3f4f7;color:#1c1c1e")
                 + "'><div style='text-align:center;padding:24px'><h2>" + TextUtils.htmlEncode(title)
@@ -170,14 +192,8 @@ public class MainActivity extends ComponentActivity {
         new Thread(() -> {
             String path = resolveShared(uri);
             if (path == null) return;
-            pendingShare = path;
-            runOnUiThread(() -> {
-                if (web == null) return;
-                web.evaluateJavascript("window.appEvent?(appEvent('share',{path:" + JSONObject.quote(path)
-                        + "}),true):false", v -> {
-                    if ("true".equals(v)) pendingShare = null;
-                });
-            });
+            pendingShare.set(path);
+            emit("share", null);          // 網頁收到後用 takeShare() 取走；網頁還沒載入完成的話，載入後會自己來拿
         }, "imgdedup-share").start();
     }
 
@@ -254,7 +270,11 @@ public class MainActivity extends ComponentActivity {
                 startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + getPackageName())));
             } catch (ActivityNotFoundException e) {
-                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (ActivityNotFoundException ignored) {
+                    // 少數裝置沒有這個設定頁
+                }
             }
         } else {
             requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE,
@@ -263,7 +283,6 @@ public class MainActivity extends ComponentActivity {
     }
 
     void setBusy(boolean busy) {
-        Intent svc = new Intent(this, ScanService.class);
         if (busy) {
             if (Build.VERSION.SDK_INT >= 33 && !askedNotification
                     && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -272,12 +291,12 @@ public class MainActivity extends ComponentActivity {
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
             }
             try {
-                ContextCompat.startForegroundService(this, svc);
+                ScanService.start(this);
             } catch (RuntimeException ignored) {
                 // 系統不允許時仍可在前景繼續掃描
             }
         } else {
-            stopService(svc);
+            ScanService.stop(this);
         }
     }
 
@@ -305,8 +324,7 @@ public class MainActivity extends ComponentActivity {
 
         @JavascriptInterface
         public String takeShare() {
-            String p = pendingShare;
-            pendingShare = null;
+            String p = pendingShare.getAndSet(null);
             return p == null ? "" : p;
         }
 

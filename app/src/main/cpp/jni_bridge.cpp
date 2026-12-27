@@ -6,8 +6,8 @@
 
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
-#include <vector>
 
 #include "gpu.h"
 #include "sr_core.h"
@@ -80,16 +80,26 @@ Java_io_github_mac430_imgdedup_Upscaler_nativeUpscale(JNIEnv* env, jclass, jbyte
     sr::Model* m = get_model(type, scale, noise, gpu);
     if (!m) return nullptr;
 
-    std::vector<unsigned char> in((size_t)w * h * 3);
-    env->GetByteArrayRegion(rgb, 0, (jsize)in.size(), (jbyte*)in.data());
+    // 用 nothrow 配置：記憶體不足時回報失敗。ncnn 關閉了 C++ 例外，std::vector 配置失敗會讓整個 App 閃退
+    typedef std::unique_ptr<unsigned char[]> Buffer;
+    size_t size = (size_t)w * h * 3;
+    Buffer in(new (std::nothrow) unsigned char[size]);
+    if (!in) return nullptr;
+    env->GetByteArrayRegion(rgb, 0, (jsize)size, (jbyte*)in.get());
 
     // waifu2x 每次 2 倍，4 倍時跑兩次；Real-CUGAN 有 4 倍模型
     const int passes = (type == sr::WAIFU2X && scale == 4) ? 2 : 1;
     int cw = w, ch = h;
     for (int p = 0; p < passes; p++)
     {
-        std::vector<unsigned char> out((size_t)cw * m->scale * ch * m->scale * 3);
-        const int r = m->process(in.data(), cw, ch, out.data());
+        size = (size_t)cw * m->scale * ch * m->scale * 3;
+        Buffer out(new (std::nothrow) unsigned char[size]);
+        if (!out)
+        {
+            LOGE("out of memory: %zu", size);
+            return nullptr;
+        }
+        const int r = m->process(in.get(), cw, ch, out.get());
         if (r != 0)
         {
             LOGE("process failed %d", r);
@@ -100,8 +110,8 @@ Java_io_github_mac430_imgdedup_Upscaler_nativeUpscale(JNIEnv* env, jclass, jbyte
         ch *= m->scale;
     }
 
-    jbyteArray result = env->NewByteArray((jsize)in.size());
+    jbyteArray result = env->NewByteArray((jsize)size);
     if (!result) return nullptr;    // 記憶體不足時 Java 端會收到 OutOfMemoryError
-    env->SetByteArrayRegion(result, 0, (jsize)in.size(), (const jbyte*)in.data());
+    env->SetByteArrayRegion(result, 0, (jsize)size, (const jbyte*)in.get());
     return result;
 }

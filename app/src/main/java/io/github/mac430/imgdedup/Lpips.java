@@ -60,7 +60,9 @@ public final class Lpips {
         if (!ok) return -1;
         Map<String, OnnxTensor> in = new HashMap<>();
         try {
-            float[][] fa = features(keyA, rgbA), fb = features(keyB, rgbB);
+            float[][] fb = CACHE.get(keyB);      // 先拿住 B：算 A 的時候可能把它擠出快取
+            float[][] fa = features(keyA, rgbA);
+            if (fb == null) fb = features(keyB, rgbB);
             for (int i = 0; i < 5; i++) {
                 in.put("feat_x_" + i, OnnxTensor.createTensor(env, FloatBuffer.wrap(fa[i]), SHAPES[i]));
                 in.put("feat_y_" + i, OnnxTensor.createTensor(env, FloatBuffer.wrap(fb[i]), SHAPES[i]));
